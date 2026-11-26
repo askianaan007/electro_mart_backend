@@ -30,7 +30,9 @@ export class InvoicesController {
   // Declared before ':id' so "outstanding" is not read as an invoice id.
   @Get('outstanding')
   @Roles(Role.ADMIN)
-  @ApiOperation({ summary: 'Every invoice with money still due (admin)' })
+  @ApiOperation({
+    summary: 'Invoices with money due and uncleared dealer cheques (admin)',
+  })
   findOutstanding() {
     return this.invoicesService.findOutstanding();
   }
