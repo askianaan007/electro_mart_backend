@@ -153,8 +153,7 @@ export class InvoicesService {
   /**
    * Every invoice that still has money due, for the dealer dues report. Same
    * rule as invoiceDuesByDealer(): net total less effective payments (bounced
-   * cheques excluded) less wallet credit used. Also returns the dealer
-   * cheques still waiting to clear. Read only.
+   * cheques excluded) less wallet credit used. Read only.
    */
   async findOutstanding() {
     const invoices = await this.prisma.invoice.findMany({
@@ -176,7 +175,7 @@ export class InvoicesService {
     });
 
     const withReturns = await this.withReturnedAmounts(invoices);
-    const outstanding = withReturns.flatMap((invoice) => {
+    return withReturns.flatMap((invoice) => {
       const paid = [
         ...invoice.payments.filter(isEffectivePayment),
         ...invoice.creditUses,
@@ -196,29 +195,6 @@ export class InvoicesService {
         },
       ];
     });
-
-    // Includes cheques on fully paid invoices and advance payments.
-    const cheques = await this.prisma.payment.findMany({
-      where: { mode: 'CHEQUE', chequeStatus: 'PENDING' },
-      include: {
-        dealer: { select: { id: true, businessName: true } },
-        invoice: { select: { invoiceNumber: true } },
-      },
-      orderBy: { chequeDate: 'asc' },
-    });
-
-    return {
-      invoices: outstanding,
-      pendingCheques: cheques.map((c) => ({
-        paymentId: c.id,
-        dealer: c.dealer,
-        invoiceNumber: c.invoice?.invoiceNumber ?? null,
-        chequeNumber: c.chequeNumber,
-        bankName: c.bankName,
-        chequeDate: c.chequeDate,
-        amount: c.amount.toNumber(),
-      })),
-    };
   }
 
   async findAllForDealer(dealerId: string, query: QueryInvoiceDto) {

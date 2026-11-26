@@ -31,7 +31,7 @@ export class InvoicesController {
   @Get('outstanding')
   @Roles(Role.ADMIN)
   @ApiOperation({
-    summary: 'Invoices with money due and uncleared dealer cheques (admin)',
+    summary: 'Every invoice with money still due (admin)',
   })
   findOutstanding() {
     return this.invoicesService.findOutstanding();
