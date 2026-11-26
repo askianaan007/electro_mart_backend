@@ -8,7 +8,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { QueryInvoiceDto } from './dto/query-invoice.dto';
 import { paginate } from '../common/utils/paginate';
-import { computeReturnedAmount } from '../common/utils/invoice-financials';
+import {
+  computeReturnedAmount,
+  isEffectivePayment,
+} from '../common/utils/invoice-financials';
 import { resetSequenceCounter } from '../common/utils/sequence';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 import { businessDateRange } from '../common/utils/business-date';
@@ -145,6 +148,53 @@ export class InvoicesService {
       page,
       limit,
     );
+  }
+
+  /**
+   * Every invoice that still has money due, for the dealer dues report. Same
+   * rule as invoiceDuesByDealer(): net total less effective payments (bounced
+   * cheques excluded) less wallet credit used. Read only.
+   */
+  async findOutstanding() {
+    const invoices = await this.prisma.invoice.findMany({
+      where: { paymentStatus: { not: PaymentStatus.PAID } },
+      include: {
+        dealer: {
+          select: {
+            id: true,
+            businessName: true,
+            ownerName: true,
+            phone: true,
+          },
+        },
+        order: { select: { deliveredAt: true } },
+        payments: { select: { amount: true, mode: true, chequeStatus: true } },
+        creditUses: { select: { amount: true } },
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+
+    const withReturns = await this.withReturnedAmounts(invoices);
+    return withReturns.flatMap((invoice) => {
+      const paid = [
+        ...invoice.payments.filter(isEffectivePayment),
+        ...invoice.creditUses,
+      ].reduce((sum, p) => sum.add(p.amount), ZERO);
+      const due = invoice.netGrandTotal.sub(paid);
+      if (!due.greaterThan(0)) return [];
+      return [
+        {
+          invoiceId: invoice.id,
+          invoiceNumber: invoice.invoiceNumber,
+          dealer: invoice.dealer,
+          invoiceDate: invoice.createdAt,
+          deliveredAt: invoice.order.deliveredAt,
+          amount: invoice.netGrandTotal.toNumber(),
+          paid: paid.toNumber(),
+          due: due.toNumber(),
+        },
+      ];
+    });
   }
 
   async findAllForDealer(dealerId: string, query: QueryInvoiceDto) {

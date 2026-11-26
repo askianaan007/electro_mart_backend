@@ -27,6 +27,14 @@ export class InvoicesController {
       : this.invoicesService.findAllForDealer(user.sub, query);
   }
 
+  // Declared before ':id' so "outstanding" is not read as an invoice id.
+  @Get('outstanding')
+  @Roles(Role.ADMIN)
+  @ApiOperation({ summary: 'Every invoice with money still due (admin)' })
+  findOutstanding() {
+    return this.invoicesService.findOutstanding();
+  }
+
   @Post('reset-counter')
   @Roles(Role.ADMIN)
   @ApiOperation({
