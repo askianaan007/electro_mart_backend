@@ -86,3 +86,33 @@ export async function computeSupplierBalance(
   };
   return { ...components, balance: supplierBalance(components) };
 }
+
+/** Preserve each counterparty's position before splitting assets and liabilities. */
+export async function computeGrossSupplierPosition(
+  client: Prisma.TransactionClient,
+) {
+  const [row] = await client.$queryRaw<
+    Array<{ payables: Prisma.Decimal; receivables: Prisma.Decimal }>
+  >`
+    WITH movements AS (
+      SELECT "supplierId", SUM("totalValue" - "transportCharges") AS amount FROM "Purchase" GROUP BY "supplierId"
+      UNION ALL
+      SELECT "supplierId", -SUM("totalAmount") FROM "PurchaseReturn" GROUP BY "supplierId"
+      UNION ALL
+      SELECT "supplierId", SUM("totalAmount") FROM "PurchaseReturnReplacement" GROUP BY "supplierId"
+      UNION ALL
+      SELECT "supplierId", -SUM(amount) FROM "SupplierPayment"
+      WHERE NOT (mode = 'CHEQUE' AND "chequeStatus" = 'RETURNED') GROUP BY "supplierId"
+      UNION ALL
+      SELECT "supplierId", SUM(amount) FROM "Refund"
+      WHERE party = 'SUPPLIER' AND "cancelledAt" IS NULL
+        AND NOT (mode = 'CHEQUE' AND "chequeStatus" = 'RETURNED') GROUP BY "supplierId"
+    ), balances AS (
+      SELECT SUM(amount) AS balance FROM movements GROUP BY "supplierId"
+    )
+    SELECT COALESCE(SUM(balance) FILTER (WHERE balance > 0), 0) AS payables,
+           COALESCE(SUM(-balance) FILTER (WHERE balance < 0), 0) AS receivables
+    FROM balances
+  `;
+  return row;
+}

@@ -23,7 +23,7 @@ export interface BalanceSheetResponse {
       /** Supplier refund cheques received, not yet cleared. */
       refundChequesReceivable: string;
       inventory: string;
-      supplierAdvances: null;
+      supplierAdvances: string;
       prepaidExpenses: null;
       otherCurrentAssets: null;
       totalCurrentAssets: string;

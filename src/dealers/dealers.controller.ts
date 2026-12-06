@@ -77,10 +77,10 @@ export class DealersController {
     return this.dealersService.remove(id, adminId);
   }
 
-  @Post(':id/clear-data')
+  @Post([':id/clear-data', ':id/confirm-empty'])
   @ApiOperation({
     summary:
-      "Permanently wipe a dealer's orders, invoices, payments, and sales returns while keeping the dealer's own profile. Requires the admin's password to confirm.",
+      "Confirm a dealer has no transaction history. Requires the admin's password.",
   })
   clearData(
     @Param('id') id: string,

@@ -49,6 +49,45 @@ describe('Supplier settlements, purchases → Liquid Cash and payables', () => {
       ...body,
     });
 
+  it('keeps positive and negative supplier balances separate across finance reports', async () => {
+    const payable = await supplierWithPurchase(10, 100);
+    const receivable = await supplierWithPurchase(4, 100);
+    const zero = await supplierWithPurchase(2, 100);
+
+    await settle(receivable.supplier.id, { amount: 400, mode: 'CASH' }).expect(
+      201,
+    );
+    await ctx
+      .post(`/purchases/${receivable.purchase.id}/cancel`, {
+        reason: 'Supplier to refund the payment',
+        cancelDate: today(),
+      })
+      .expect(201);
+    await settle(zero.supplier.id, { amount: 200, mode: 'CASH' }).expect(201);
+
+    expect(await balance(payable.supplier.id)).toBe(1000);
+    expect(await balance(receivable.supplier.id)).toBe(-400);
+    expect(await balance(zero.supplier.id)).toBe(0);
+    const summary = (await ctx.get('/credit-balance/summary').expect(200)).body;
+    expect(summary).toMatchObject({
+      supplierPayables: 1000,
+      supplierReceivables: 400,
+      netSupplierPosition: 600,
+      balance: 600,
+    });
+
+    const dashboard = (await ctx.get('/dashboard/admin').expect(200)).body;
+    expect(dashboard).toMatchObject({
+      supplierPayables: 1000,
+      supplierReceivables: 400,
+      netSupplierPosition: 600,
+      creditBalance: 600,
+    });
+    const sheet = (await ctx.get('/balance-sheet').expect(200)).body;
+    expect(sheet.liabilities.current.accountsPayable).toBe('1000.00');
+    expect(sheet.assets.current.supplierAdvances).toBe('400.00');
+  });
+
   it('LC-08 rule: transport charges are deducted from the payable (supplier-borne), not a cash movement', async () => {
     const { supplier } = await supplierWithPurchase(10, 100, 150);
     expect(await balance(supplier.id)).toBe(850);

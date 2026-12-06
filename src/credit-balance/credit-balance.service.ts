@@ -4,7 +4,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { paginate } from '../common/utils/paginate';
 import { likeContains } from '../common/utils/like-pattern';
 import { QueryCreditBalanceHistoryDto } from './dto/query-credit-balance-history.dto';
-import { computeSupplierBalance } from '../common/utils/supplier-balance';
+import {
+  computeGrossSupplierPosition,
+  computeSupplierBalance,
+} from '../common/utils/supplier-balance';
 import {
   startOfBusinessDay,
   startOfNextBusinessDay,
@@ -59,8 +62,8 @@ export class CreditBalanceService {
    * to suppliers) — the same supplierBalance() formula CreditsService uses
    * per supplier, summed globally.
    */
-  private async computeBalanceBreakdown() {
-    const c = await computeSupplierBalance(this.prisma);
+  private async computeBalanceBreakdown(client: Prisma.TransactionClient) {
+    const c = await computeSupplierBalance(client);
     return {
       balance: toNumber(c.balance),
       totalPurchases: toNumber(c.purchases),
@@ -72,43 +75,34 @@ export class CreditBalanceService {
     };
   }
 
-  /**
-   * Single source of truth for the dashboard's "Credit Balance" figure —
-   * also consumed by DashboardService so the two can never drift apart.
-   * Everything the business owes: suppliers plus customers' wallet money.
-   */
-  async getCurrentBalance(): Promise<number> {
-    const [{ balance }, wallets] = await Promise.all([
-      this.computeBalanceBreakdown(),
-      totalDealerWallets(this.prisma),
-    ]);
-    return balance + toNumber(wallets.total);
-  }
-
   async getSummary() {
-    const [breakdown, pendingChequeAgg, wallets] = await Promise.all([
-      this.computeBalanceBreakdown(),
-      this.prisma.supplierPayment.aggregate({
-        where: { mode: 'CHEQUE', chequeStatus: 'PENDING' },
-        _sum: { amount: true },
-      }),
-      totalDealerWallets(this.prisma),
-    ]);
-    const customerWallets = toNumber(wallets.total);
+    return this.prisma.$transaction(
+      async (tx) => {
+        const [breakdown, pendingChequeAgg, wallets, supplierPosition] =
+          await Promise.all([
+            this.computeBalanceBreakdown(tx),
+            tx.supplierPayment.aggregate({
+              where: { mode: 'CHEQUE', chequeStatus: 'PENDING' },
+              _sum: { amount: true },
+            }),
+            totalDealerWallets(tx),
+            computeGrossSupplierPosition(tx),
+          ]);
+        const customerWallets = toNumber(wallets.total);
 
-    return {
-      // `balance` stays the supplier payable — the balance sheet reads it as
-      // Accounts Payable, and its receivables already net customer credit.
-      ...breakdown,
-      // Extra money customers paid, kept in their wallets — also owed back.
-      customerWallets,
-      customerWalletDealers: wallets.dealers,
-      totalOwed: breakdown.balance + customerWallets,
-      // Already included in `balance` above (pending cheques reduce what's
-      // owed immediately) — informational only, flagging what would bounce
-      // back onto the balance if any of these cheques are later returned.
-      pendingChequeSettlements: toNumber(pendingChequeAgg._sum.amount),
-    };
+        return {
+          ...breakdown,
+          supplierPayables: toNumber(supplierPosition.payables),
+          supplierReceivables: toNumber(supplierPosition.receivables),
+          netSupplierPosition: breakdown.balance,
+          customerWallets,
+          customerWalletDealers: wallets.dealers,
+          totalOwed: breakdown.balance + customerWallets,
+          pendingChequeSettlements: toNumber(pendingChequeAgg._sum.amount),
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
   }
 
   /**

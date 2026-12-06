@@ -172,6 +172,8 @@ describe('BalanceSheetService', () => {
     });
     creditBalanceService.getSummary.mockResolvedValue({
       balance: 120_000,
+      supplierPayables: 120_000,
+      supplierReceivables: 0,
       totalPurchases: 200_000,
       totalTransportCharges: 0,
       totalReturns: 10_000,
@@ -396,6 +398,8 @@ describe('BalanceSheetService', () => {
       });
       creditBalanceService.getSummary.mockResolvedValue({
         balance: 40_000,
+        supplierPayables: 40_000,
+        supplierReceivables: 0,
         totalPurchases: 40_000,
         totalTransportCharges: 0,
         totalReturns: 0,
@@ -540,6 +544,8 @@ describe('BalanceSheetService', () => {
       wireCleanFixture();
       creditBalanceService.getSummary.mockResolvedValue({
         balance: 120_000,
+        supplierPayables: 120_000,
+        supplierReceivables: 0,
         totalPurchases: 200_000,
         totalTransportCharges: 5_000,
         totalReturns: 10_000,
@@ -575,6 +581,8 @@ describe('BalanceSheetService', () => {
       wireCleanFixture();
       creditBalanceService.getSummary.mockResolvedValue({
         balance: 120_000,
+        supplierPayables: 120_000,
+        supplierReceivables: 0,
         totalTransportCharges: 80_000,
         pendingChequeSettlements: 0,
       });
@@ -628,6 +636,8 @@ describe('BalanceSheetService', () => {
       const before = await service.getSummary();
       creditBalanceService.getSummary.mockResolvedValue({
         balance: 120_000,
+        supplierPayables: 120_000,
+        supplierReceivables: 0,
         totalPurchases: 200_000,
         totalTransportCharges: 0,
         totalReturns: 10_000,
@@ -654,11 +664,29 @@ describe('BalanceSheetService', () => {
     });
   });
 
+  it('presents recoverable supplier balances and payables separately', async () => {
+    wireCleanFixture();
+    const baseline = await service.getSummary();
+    wireCleanFixture();
+    creditBalanceService.getSummary.mockResolvedValue({
+      balance: 120_000,
+      supplierPayables: 160_000,
+      supplierReceivables: 40_000,
+      pendingChequeSettlements: 0,
+      totalTransportCharges: 0,
+    });
+
+    const result = await service.getSummary();
+    expect(result.liabilities.current.accountsPayable).toBe('160000.00');
+    expect(result.assets.current.supplierAdvances).toBe('40000.00');
+    expect(result.summary.rawDifference).toBe(baseline.summary.rawDifference);
+  });
+
   describe('unsupported categories', () => {
     it('reports every unsupported category as null, never as a summed 0', async () => {
       wireCleanFixture();
       const result = await service.getSummary();
-      expect(result.assets.current.supplierAdvances).toBeNull();
+      expect(result.assets.current.supplierAdvances).toBe('0.00');
       expect(result.assets.current.prepaidExpenses).toBeNull();
       expect(result.assets.nonCurrent.fixedAssets).toBeNull();
       expect(result.assets.nonCurrent.accumulatedDepreciation).toBeNull();
@@ -666,10 +694,7 @@ describe('BalanceSheetService', () => {
       expect(result.liabilities.current.accruedExpenses).toBeNull();
       expect(result.liabilities.nonCurrent.loans).toBeNull();
       expect(result.unsupported).toEqual(
-        expect.arrayContaining([
-          'assets.current.supplierAdvances',
-          'liabilities.nonCurrent.loans',
-        ]),
+        expect.arrayContaining(['liabilities.nonCurrent.loans']),
       );
     });
   });

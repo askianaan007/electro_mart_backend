@@ -112,16 +112,20 @@ export class BalanceSheetService {
       customerAdvances,
     );
     const inventory = inventoryRows[0]?.value ?? ZERO;
+    const supplierAdvances = new Prisma.Decimal(
+      creditBalance.supplierReceivables,
+    );
     const totalCurrentAssets = cashAndBank
       .add(accountsReceivable)
       .add(chequesInHand)
       .add(refundChequesReceivable)
+      .add(supplierAdvances)
       .add(inventory);
     const totalNonCurrentAssets = ZERO; // §14 — Fixed Assets unsupported, not summed in as 0-with-data
     const totalAssets = totalCurrentAssets.add(totalNonCurrentAssets);
 
     // ---- Liabilities (§7) — commissionPayable deliberately excluded, see memorandum below ----
-    const accountsPayable = new Prisma.Decimal(creditBalance.balance);
+    const accountsPayable = new Prisma.Decimal(creditBalance.supplierPayables);
     const supplierChequesIssued = new Prisma.Decimal(
       creditBalance.pendingChequeSettlements,
     );
@@ -240,7 +244,7 @@ export class BalanceSheetService {
           chequesInHand: money(chequesInHand),
           refundChequesReceivable: money(refundChequesReceivable),
           inventory: money(inventory),
-          supplierAdvances: null,
+          supplierAdvances: money(supplierAdvances),
           prepaidExpenses: null,
           otherCurrentAssets: null,
           totalCurrentAssets: money(totalCurrentAssets),
@@ -304,7 +308,6 @@ export class BalanceSheetService {
       },
       accountingWarnings,
       unsupported: [
-        'assets.current.supplierAdvances',
         'assets.current.prepaidExpenses',
         'assets.current.otherCurrentAssets',
         'assets.nonCurrent.fixedAssets',

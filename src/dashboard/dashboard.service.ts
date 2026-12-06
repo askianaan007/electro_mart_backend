@@ -239,7 +239,7 @@ export class DashboardService {
       returnedQtyGrouped,
       monthlyKpis,
       liquidCashSummary,
-      creditBalance,
+      creditPosition,
       upcomingCheques,
     ] = await Promise.all([
       this.prisma.order.aggregate({
@@ -302,7 +302,7 @@ export class DashboardService {
       }),
       this.getMonthlyKpis(),
       this.liquidCashService.getSummary(),
-      this.creditBalanceService.getCurrentBalance(),
+      this.creditBalanceService.getSummary(),
       this.creditsService.getUpcomingCheques(),
     ]);
 
@@ -370,7 +370,11 @@ export class DashboardService {
       // Outstanding Payments) but not yet cleared by the bank, so not yet
       // counted in Total Collected either — see LiquidCashService.getSummary.
       pendingDealerCheques: liquidCashSummary.pendingDealerCheques,
-      creditBalance,
+      creditBalance: creditPosition.totalOwed,
+      supplierPayables: creditPosition.supplierPayables,
+      supplierReceivables: creditPosition.supplierReceivables,
+      netSupplierPosition: creditPosition.netSupplierPosition,
+      customerWallets: creditPosition.customerWallets,
       upcomingCheques: upcomingCheques.cheques,
       chequesDueCount: upcomingCheques.dueCount,
       chequesDueTotal: upcomingCheques.dueTotal,

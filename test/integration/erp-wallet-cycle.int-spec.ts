@@ -1,4 +1,4 @@
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument -- assertions read untyped JSON response bodies (supertest) */
+/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-return -- assertions read untyped JSON response bodies (supertest) */
 import {
   createDealer,
   createInvestor,
@@ -9,6 +9,7 @@ import {
 } from '../support/fixtures';
 import { assertCashInvariants } from '../support/invariants';
 import {
+  ADMIN_PASSWORD,
   createTestApp,
   resetWithAdmin,
   TestContext,
@@ -32,6 +33,19 @@ describe('Full ERP cycle with the dealer wallet', () => {
   });
   beforeEach(async () => {
     await resetWithAdmin(ctx.prisma);
+  });
+
+  it('allows password-confirmed cleanup of an empty customer', async () => {
+    const dealer = await createDealer(ctx.prisma);
+    await ctx
+      .post(`/dealers/${dealer.id}/confirm-empty`, { password: 'incorrect' })
+      .expect(401);
+    await ctx
+      .post(`/dealers/${dealer.id}/confirm-empty`, { password: ADMIN_PASSWORD })
+      .expect(201);
+    expect(
+      await ctx.prisma.dealer.findUnique({ where: { id: dealer.id } }),
+    ).not.toBeNull();
   });
 
   it('every figure agrees through overpayment, wallet use, return, refund and a bounce', async () => {
@@ -105,6 +119,13 @@ describe('Full ERP cycle with the dealer wallet', () => {
     await pay(a.invoice.id, 12_000, { excessToWallet: true }).expect(201);
     expect(await wallet()).toMatchObject({ balance: 2000, available: 2000 });
 
+    await ctx
+      .post(`/dealers/${dealer.id}/clear-data`, { password: ADMIN_PASSWORD })
+      .expect(409);
+    expect(
+      await ctx.prisma.payment.count({ where: { dealerId: dealer.id } }),
+    ).toBe(1);
+
     // B: 4,000 bill, 1,500 from the wallet at order time, 2,500 cash.
     const b = await sell(2, 1500);
     await pay(b.invoice.id, 2501).expect(400);
@@ -139,6 +160,23 @@ describe('Full ERP cycle with the dealer wallet', () => {
         reason: 'wallet refund',
       })
       .expect(201);
+    const cashBeforeClear = (await ctx.get('/liquid-cash/summary').expect(200))
+      .body.balance;
+    const walletBeforeClear = await wallet();
+    const refundsBeforeClear = await ctx.prisma.refund.findMany({
+      where: { dealerId: dealer.id },
+    });
+    await ctx
+      .post(`/dealers/${dealer.id}/confirm-empty`, { password: ADMIN_PASSWORD })
+      .expect(409);
+    expect(
+      await ctx.prisma.refund.findMany({ where: { dealerId: dealer.id } }),
+    ).toEqual(refundsBeforeClear);
+    expect(await wallet()).toEqual(walletBeforeClear);
+    expect(
+      (await ctx.get('/liquid-cash/summary').expect(200)).body.balance,
+    ).toBe(cashBeforeClear);
+
     await ctx
       .post('/expenses', {
         description: 'rent',
