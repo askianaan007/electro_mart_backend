@@ -10,7 +10,7 @@ const ZERO = new Prisma.Decimal(0);
 const ORDER_INCLUDE = {
   items: { include: { product: { select: { costPrice: true } } } },
   dealer: { select: { id: true, businessName: true } },
-  invoice: { select: { invoiceNumber: true } },
+  invoice: { select: { id: true, invoiceNumber: true } },
 } satisfies Prisma.OrderInclude;
 
 type OrderWithRelations = Prisma.OrderGetPayload<{
@@ -101,6 +101,7 @@ export class SalesAnalysisService {
     return {
       orderId: order.id,
       orderNumber: order.orderNumber,
+      invoiceId: order.invoice?.id ?? null,
       invoiceNumber: order.invoice?.invoiceNumber ?? null,
       dealerId: order.dealer.id,
       dealerName: order.dealer.businessName,
