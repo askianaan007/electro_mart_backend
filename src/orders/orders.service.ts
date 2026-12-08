@@ -1295,6 +1295,70 @@ export class OrdersService {
   }
 
   /**
+   * Steps a COMPLETED order back to DELIVERED, undoing exactly the two
+   * effects that are specific to reaching COMPLETED (the dealer balance
+   * increment and completedAt) — not the serial sale, which already
+   * happened at DELIVERED and stays correct either way. For correcting an
+   * order that was marked complete by mistake. Blocked the same way
+   * deletion is: once a payment, wallet credit, or sales return has
+   * touched this order, its numbers are no longer safe to unwind.
+   */
+  async revertCompletion(id: string, adminId: string) {
+    const order = await this.prisma.order.findUnique({
+      where: { id },
+      include: {
+        invoice: { include: { payments: true, creditUses: true } },
+        salesReturns: { select: { id: true } },
+      },
+    });
+    if (!order) throw new NotFoundException('Order not found');
+    if (order.status !== OrderStatus.COMPLETED) {
+      throw new BadRequestException(
+        'Only a completed order can have its completion reverted',
+      );
+    }
+    if (order.salesReturns.length > 0) {
+      throw new BadRequestException(
+        'This order has a sales return recorded against it and cannot be reverted',
+      );
+    }
+    if (order.invoice && order.invoice.payments.length > 0) {
+      throw new BadRequestException(
+        "This order's invoice already has payments recorded and cannot be reverted",
+      );
+    }
+    if (order.invoice && order.invoice.creditUses.length > 0) {
+      throw new BadRequestException(
+        "This order's invoice was paid with wallet credit — remove that credit from the invoice first",
+      );
+    }
+
+    return this.prisma.$transaction(async (tx) => {
+      if (order.invoice) {
+        await tx.dealer.update({
+          where: { id: order.dealerId },
+          data: { outstandingBalance: { decrement: order.invoice.grandTotal } },
+        });
+      }
+
+      const saved = await tx.order.update({
+        where: { id },
+        data: { status: OrderStatus.DELIVERED, completedAt: null },
+        include: this.orderInclude,
+      });
+
+      await this.activityLogService.log(tx, {
+        adminId,
+        action: 'ORDER_COMPLETION_REVERTED',
+        targetId: id,
+        details: `Reverted order ${order.orderNumber} from COMPLETED back to DELIVERED${order.invoice ? ` (reversed ${order.invoice.grandTotal.toString()} from dealer balance)` : ''}`,
+      });
+
+      return saved;
+    }, TRANSACTION_OPTIONS);
+  }
+
+  /**
    * Deletes an order at any status, including COMPLETED, reversing
    * everything it caused: the stock it reserved, the dealer balance it
    * added (if it had been completed), and its invoice. Blocked outright if

@@ -149,6 +149,19 @@ export class OrdersController {
     return this.ordersService.completeDirectly(id, adminId);
   }
 
+  @Patch(':id/revert-completion')
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Correct a mistaken Complete: step a COMPLETED order back to Delivered, reversing the dealer balance it added. Blocked once a payment, wallet credit, or sales return exists against it',
+  })
+  revertCompletion(
+    @Param('id') id: string,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.ordersService.revertCompletion(id, adminId);
+  }
+
   @Delete(':id')
   @Roles(Role.ADMIN)
   @ApiOperation({
