@@ -3,10 +3,20 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { PaymentStatus, Prisma, Role } from '@prisma/client';
+import {
+  ChequeStatus,
+  PaymentStatus,
+  Prisma,
+  ProductUnitStatus,
+  Role,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
-import { QueryInvoiceDto } from './dto/query-invoice.dto';
+import {
+  CHEQUE_PENDING,
+  InvoiceStatusFilter,
+  QueryInvoiceDto,
+} from './dto/query-invoice.dto';
 import { paginate } from '../common/utils/paginate';
 import {
   computeReturnedAmount,
@@ -92,10 +102,59 @@ export class InvoicesService {
     });
   }
 
-  private buildPaymentStatusWhere(
-    paymentStatus?: PaymentStatus,
-  ): Prisma.InvoiceWhereInput {
+  /**
+   * PAID invoices still waiting on a cheque: the backend counts a pending
+   * cheque as paid, but the money that has actually cleared (payments other
+   * than pending cheques, plus wallet credit) is still short of the net total.
+   * Mirrors displayPaymentStatus() on the frontend.
+   */
+  private async chequePendingInvoiceIds(dealerId?: string) {
+    const candidates = await this.prisma.invoice.findMany({
+      where: {
+        dealerId,
+        paymentStatus: PaymentStatus.PAID,
+        payments: {
+          some: { mode: 'CHEQUE', chequeStatus: ChequeStatus.PENDING },
+        },
+      },
+      select: {
+        id: true,
+        orderId: true,
+        grandTotal: true,
+        payments: { select: { amount: true, mode: true, chequeStatus: true } },
+        creditUses: { select: { amount: true } },
+      },
+    });
+    const withReturns = await this.withReturnedAmounts(candidates);
+    return withReturns
+      .filter((invoice) => {
+        const cleared = invoice.payments
+          .filter(
+            (p) =>
+              isEffectivePayment(p) &&
+              !(p.mode === 'CHEQUE' && p.chequeStatus === ChequeStatus.PENDING),
+          )
+          .reduce((sum, p) => sum.add(p.amount), ZERO)
+          .add(invoice.creditUses.reduce((sum, u) => sum.add(u.amount), ZERO));
+        return cleared.lessThan(invoice.netGrandTotal);
+      })
+      .map((invoice) => invoice.id);
+  }
+
+  private async buildPaymentStatusWhere(
+    paymentStatus?: InvoiceStatusFilter,
+    dealerId?: string,
+  ): Promise<Prisma.InvoiceWhereInput> {
     if (!paymentStatus) return {};
+    if (paymentStatus === CHEQUE_PENDING) {
+      return { id: { in: await this.chequePendingInvoiceIds(dealerId) } };
+    }
+    if (paymentStatus === PaymentStatus.PAID) {
+      return {
+        paymentStatus,
+        id: { notIn: await this.chequePendingInvoiceIds(dealerId) },
+      };
+    }
     const now = new Date();
     if (paymentStatus === PaymentStatus.OVERDUE) {
       return {
@@ -118,22 +177,58 @@ export class InvoicesService {
   async findAllForAdmin(query: QueryInvoiceDto) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
+    // One box searches invoice number, customer (business or owner name) and
+    // the serial numbers on the invoice. Serials compare on serialKey
+    // (uppercase, no spaces), the same way the units search does.
+    const search = query.search?.trim();
+    const serialKey = search?.replace(/\s+/g, '').toUpperCase();
+    const serialMatch: Prisma.ProductUnitWhereInput = {
+      serialKey: { contains: serialKey },
+      status: { in: [ProductUnitStatus.ALLOCATED, ProductUnitStatus.SOLD] },
+    };
 
     const where: Prisma.InvoiceWhereInput = {
-      ...this.buildPaymentStatusWhere(query.paymentStatus),
+      // AND keeps the status filter's own OR apart from the search OR.
+      AND: [
+        await this.buildPaymentStatusWhere(query.paymentStatus, query.dealerId),
+      ],
       dealerId: query.dealerId,
       ...((query.dateFrom || query.dateTo) && {
         createdAt: businessDateRange(query.dateFrom, query.dateTo),
       }),
-      ...(query.search && {
-        invoiceNumber: { contains: query.search, mode: 'insensitive' },
+      ...(search && {
+        OR: [
+          { invoiceNumber: { contains: search, mode: 'insensitive' } },
+          {
+            dealer: { businessName: { contains: search, mode: 'insensitive' } },
+          },
+          { dealer: { ownerName: { contains: search, mode: 'insensitive' } } },
+          ...(serialKey ? [{ order: { units: { some: serialMatch } } }] : []),
+        ],
       }),
     };
 
     const [data, total] = await this.prisma.$transaction([
       this.prisma.invoice.findMany({
         where,
-        include: this.invoiceListInclude,
+        include: {
+          ...this.invoiceListInclude,
+          order: {
+            select: {
+              // For the invoices PDF's delivered date column.
+              deliveredAt: true,
+              // The serials that matched, so the list can show why a row is there.
+              ...(serialKey && {
+                units: {
+                  where: serialMatch,
+                  select: { serialNumber: true },
+                  orderBy: { serialKey: 'asc' },
+                  take: 3,
+                },
+              }),
+            },
+          },
+        },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
@@ -143,7 +238,14 @@ export class InvoicesService {
 
     const withReturns = await this.withReturnedAmounts(data);
     return paginate(
-      withReturns.map((i) => this.withComputedStatus(i)),
+      withReturns.map((invoice) => {
+        const { order, ...rest } = invoice;
+        return {
+          ...this.withComputedStatus(rest),
+          deliveredAt: order.deliveredAt,
+          matchedSerials: order.units?.map((u) => u.serialNumber) ?? [],
+        };
+      }),
       total,
       page,
       limit,
@@ -203,7 +305,7 @@ export class InvoicesService {
 
     const where: Prisma.InvoiceWhereInput = {
       dealerId,
-      ...this.buildPaymentStatusWhere(query.paymentStatus),
+      ...(await this.buildPaymentStatusWhere(query.paymentStatus, dealerId)),
       ...((query.dateFrom || query.dateTo) && {
         createdAt: businessDateRange(query.dateFrom, query.dateTo),
       }),
