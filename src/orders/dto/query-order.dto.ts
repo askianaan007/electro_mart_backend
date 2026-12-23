@@ -1,6 +1,13 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { OrderStatus } from '@prisma/client';
-import { IsDateString, IsEnum, IsOptional, IsUUID } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsDateString,
+  IsEnum,
+  IsOptional,
+  IsUUID,
+} from 'class-validator';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 
 export class QueryOrderDto extends PaginationQueryDto {
@@ -27,4 +34,17 @@ export class QueryOrderDto extends PaginationQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Admin only: only orders with tracked units still without a serial',
+  })
+  @IsOptional()
+  // Read the raw value: implicit conversion would turn the string 'false' into true.
+  @Transform(
+    ({ obj, key }: { obj: Record<string, unknown>; key: string }) =>
+      obj[key] === true || obj[key] === 'true',
+  )
+  @IsBoolean()
+  missingSerials?: boolean;
 }

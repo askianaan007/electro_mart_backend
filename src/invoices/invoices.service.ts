@@ -18,6 +18,7 @@ import {
   QueryInvoiceDto,
 } from './dto/query-invoice.dto';
 import { paginate } from '../common/utils/paginate';
+import { serialsMissingByOrder } from '../common/utils/serials-missing';
 import {
   computeReturnedAmount,
   isEffectivePayment,
@@ -187,7 +188,18 @@ export class InvoicesService {
       status: { in: [ProductUnitStatus.ALLOCATED, ProductUnitStatus.SOLD] },
     };
 
+    const missingOrderIds = query.missingSerials
+      ? [
+          ...(
+            await serialsMissingByOrder(this.prisma, {
+              dealerId: query.dealerId,
+            })
+          ).keys(),
+        ]
+      : null;
+
     const where: Prisma.InvoiceWhereInput = {
+      ...(missingOrderIds && { orderId: { in: missingOrderIds } }),
       // AND keeps the status filter's own OR apart from the search OR.
       AND: [
         await this.buildPaymentStatusWhere(query.paymentStatus, query.dealerId),
@@ -237,6 +249,9 @@ export class InvoicesService {
     ]);
 
     const withReturns = await this.withReturnedAmounts(data);
+    const missing = await serialsMissingByOrder(this.prisma, {
+      orderIds: data.map((invoice) => invoice.orderId),
+    });
     return paginate(
       withReturns.map((invoice) => {
         const { order, ...rest } = invoice;
@@ -244,6 +259,7 @@ export class InvoicesService {
           ...this.withComputedStatus(rest),
           deliveredAt: order.deliveredAt,
           matchedSerials: order.units?.map((u) => u.serialNumber) ?? [],
+          serialsMissing: missing.get(invoice.orderId) ?? 0,
         };
       }),
       total,
