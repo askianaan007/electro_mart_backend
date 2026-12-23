@@ -128,6 +128,15 @@ export class QueryUnitsDto extends PaginationQueryDto {
   @IsOptional()
   @IsUUID()
   orderId?: string;
+
+  @ApiPropertyOptional({
+    enum: ['ACTIVE', 'ENDING', 'EXPIRED'],
+    description:
+      'ACTIVE: warranty still running. ENDING: ends within 30 days. EXPIRED: already ended.',
+  })
+  @IsOptional()
+  @IsIn(['ACTIVE', 'ENDING', 'EXPIRED'])
+  warranty?: 'ACTIVE' | 'ENDING' | 'EXPIRED';
 }
 
 export class UpdateUnitDto {

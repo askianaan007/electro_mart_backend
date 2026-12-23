@@ -279,7 +279,8 @@ export class InventoryService {
 
     return logs.map((log) => {
       const ref = log.reference;
-      let description = ref ?? '—';
+      // Plain words for the ledger: no # or dash symbols, as on every screen.
+      let description = ref ?? 'No note';
       let performedBy: string | null = null;
 
       if (ref && UUID_RE.test(ref)) {
@@ -289,12 +290,12 @@ export class InventoryService {
         const purchaseReturn = purchaseReturnMap.get(ref);
 
         if (purchase) {
-          description = `Purchase invoice #${purchase.invoiceNumber} — ${purchase.supplier.name}`;
+          description = `Purchase invoice No ${purchase.invoiceNumber}, ${purchase.supplier.name}`;
           performedBy = purchase.admin?.name
             ? `Admin: ${purchase.admin.name}`
             : null;
         } else if (order) {
-          description = `Order #${order.orderNumber} — ${order.dealer.businessName}`;
+          description = `Order No ${order.orderNumber}, ${order.dealer.businessName}`;
           const adminName =
             order.approvedByAdmin?.name ?? order.createdByAdmin?.name;
           performedBy = adminName
@@ -303,10 +304,10 @@ export class InventoryService {
               ? `Rep: ${order.createdByRep.name}`
               : null;
         } else if (salesReturn) {
-          description = `Sales return #${salesReturn.returnNumber} — ${salesReturn.dealer.businessName} (order #${salesReturn.order.orderNumber})`;
+          description = `Sales return No ${salesReturn.returnNumber}, ${salesReturn.dealer.businessName}, Order No ${salesReturn.order.orderNumber}`;
           performedBy = closestActorName(ref, log.createdAt);
         } else if (purchaseReturn) {
-          description = `Purchase return #${purchaseReturn.returnNumber} — ${purchaseReturn.supplier.name}`;
+          description = `Purchase return No ${purchaseReturn.returnNumber}, ${purchaseReturn.supplier.name}`;
           performedBy = closestActorName(ref, log.createdAt);
         }
       } else if (ref) {

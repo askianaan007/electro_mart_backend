@@ -25,6 +25,7 @@ import {
   ValidateSerialsDto,
   WarrantySwapDto,
 } from './dto/product-units.dto';
+import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -84,6 +85,25 @@ export class ProductUnitsController {
   })
   unlabelled(@Param('productId', ParseUUIDPipe) productId: string) {
     return this.productUnitsService.unlabelled(productId);
+  }
+
+  @Get('product-units/suggest')
+  @Throttle({ default: { limit: 600, ttl: 60_000 } })
+  @ApiOperation({
+    summary:
+      'Serials and products matching part of a code, for suggestions while typing (read only)',
+  })
+  suggest(@Query('q') q?: string) {
+    return this.productUnitsService.suggest(q ?? '');
+  }
+
+  @Get('product-units/warranty-replacements')
+  @ApiOperation({
+    summary:
+      'Defective units replaced under warranty, with the replacement serial (read only)',
+  })
+  warrantyReplacements(@Query() query: PaginationQueryDto) {
+    return this.productUnitsService.listWarrantyReplacements(query);
   }
 
   @Get('product-units/scan/:code')

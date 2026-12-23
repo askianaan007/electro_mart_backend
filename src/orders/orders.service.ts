@@ -1013,11 +1013,13 @@ export class OrdersService {
     if (requester.role === 'DEALER' && order.dealerId !== requester.id) {
       throw new ForbiddenException('You do not have access to this order');
     }
-    const [serialAnnex, serialProgress] = await Promise.all([
-      this.productUnitsService.serialAnnexForOrder(id),
-      this.productUnitsService.serialProgressForOrder(id),
-    ]);
-    return { ...order, serialAnnex, serialProgress };
+    const [serialAnnex, serialProgress, warrantyReplacements] =
+      await Promise.all([
+        this.productUnitsService.serialAnnexForOrder(id),
+        this.productUnitsService.serialProgressForOrder(id),
+        this.productUnitsService.warrantyReplacementsForOrder(id),
+      ]);
+    return { ...order, serialAnnex, serialProgress, warrantyReplacements };
   }
 
   async approve(id: string, adminId: string, dto?: ApproveOrderDto) {

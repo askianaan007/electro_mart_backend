@@ -357,14 +357,16 @@ export class InvoicesService {
       invoice.orderId,
     );
     // Invoice page 2 (Bar_code_plan.md §7.4) — dealer-safe fields only.
-    const serialAnnex = await this.productUnitsService.serialAnnexForOrder(
-      invoice.orderId,
-    );
+    const [serialAnnex, warrantyReplacements] = await Promise.all([
+      this.productUnitsService.serialAnnexForOrder(invoice.orderId),
+      this.productUnitsService.warrantyReplacementsForOrder(invoice.orderId),
+    ]);
     return this.withComputedStatus({
       ...invoice,
       returnedAmount,
       netGrandTotal: invoice.grandTotal.sub(returnedAmount),
       serialAnnex,
+      warrantyReplacements,
     });
   }
 
