@@ -79,6 +79,8 @@ type PaymentSnapshot = {
   chequeDate: string | null;
   collectedDate: string | null;
   remarks: string | null;
+  /** Missing in snapshots taken before crossed cheques were recorded. */
+  chequeCrossed?: boolean;
   collectionSubmissionId: string | null;
 };
 
@@ -104,6 +106,7 @@ function toSnapshot(
     chequeDate: toIso(p.chequeDate),
     collectedDate: toIso(p.collectedDate),
     remarks: p.remarks,
+    chequeCrossed: p.chequeCrossed,
     collectionSubmissionId: p.collectionSubmission?.id ?? null,
   };
 }
@@ -125,6 +128,7 @@ function fromSnapshot(s: PaymentSnapshot) {
     chequeDate: fromIso(s.chequeDate),
     collectedDate: fromIso(s.collectedDate),
     remarks: s.remarks,
+    chequeCrossed: s.chequeCrossed ?? false,
   };
 }
 
@@ -247,6 +251,8 @@ export class PaymentsService {
         chequeStatusUpdatedAt: dto.mode === 'CHEQUE' ? new Date() : undefined,
         bankName: dto.mode === 'CHEQUE' ? dto.bankName : undefined,
         chequeNumber: dto.mode === 'CHEQUE' ? dto.chequeNumber : undefined,
+        chequeCrossed:
+          dto.mode === 'CHEQUE' ? (dto.chequeCrossed ?? false) : false,
         chequeDate:
           dto.mode === 'CHEQUE' && dto.chequeDate
             ? new Date(dto.chequeDate)
@@ -350,6 +356,7 @@ export class PaymentsService {
               : null,
           bankName: isCheque ? dto.bankName : null,
           chequeNumber: isCheque ? dto.chequeNumber : null,
+          chequeCrossed: isCheque ? (dto.chequeCrossed ?? false) : false,
           chequeDate:
             isCheque && dto.chequeDate ? new Date(dto.chequeDate) : null,
           collectedDate:
@@ -623,6 +630,7 @@ export class PaymentsService {
             chequeStatusUpdatedAt: restored.chequeStatusUpdatedAt,
             bankName: restored.bankName,
             chequeNumber: restored.chequeNumber,
+            chequeCrossed: restored.chequeCrossed,
             chequeDate: restored.chequeDate,
             collectedDate: restored.collectedDate,
             remarks: restored.remarks,
@@ -852,6 +860,29 @@ export class PaymentsService {
     }
   }
 
+  /**
+   * Every bank name already typed on a cheque, across payments, refunds,
+   * supplier and rep settlements, investments, rep collections and the cheque
+   * flow, with how many records use it. Only reads: the stored names are left
+   * as they are, and the bank dropdown groups their spellings.
+   */
+  async bankNames(): Promise<{ name: string; count: number }[]> {
+    const rows = await this.prisma.$queryRaw<{ name: string; count: number }[]>`
+      SELECT name, SUM(n)::int AS count FROM (
+        SELECT btrim("bankName") AS name, count(*) AS n FROM "Payment" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "SupplierPayment" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "Investment" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "RepresentativeSettlement" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "Refund" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "CollectionSubmission" GROUP BY 1
+        UNION ALL SELECT btrim("bankName"), count(*) FROM "ChequeFlowEntry" GROUP BY 1
+      ) names
+      WHERE name IS NOT NULL AND name <> ''
+      GROUP BY name
+      ORDER BY count DESC, name`;
+    return rows;
+  }
+
   async findAllForAdmin(query: QueryPaymentDto) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -869,6 +900,11 @@ export class PaymentsService {
           { reference: { contains: query.search, mode: 'insensitive' } },
           { chequeNumber: { contains: query.search, mode: 'insensitive' } },
           { bankName: { contains: query.search, mode: 'insensitive' } },
+          {
+            invoice: {
+              invoiceNumber: { contains: query.search, mode: 'insensitive' },
+            },
+          },
         ],
       }),
     };

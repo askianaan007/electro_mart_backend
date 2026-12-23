@@ -57,6 +57,16 @@ export class PaymentsController {
       : this.paymentsService.findAllForDealer(user.sub, query);
   }
 
+  @Get('bank-names')
+  @Roles(Role.ADMIN)
+  @ApiOperation({
+    summary:
+      'Bank names typed on earlier cheques, with how often each was used. Read only',
+  })
+  bankNames() {
+    return this.paymentsService.bankNames();
+  }
+
   @Get('deleted')
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'List deleted payments that can still be restored' })

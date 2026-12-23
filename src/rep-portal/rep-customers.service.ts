@@ -156,6 +156,8 @@ export class RepCustomersService {
           unlimitedCredit: true, // §29.2 — PENDING_APPROVAL is the real checkpoint for a brand-new shop
           source: DealerSource.REP_PORTAL,
           createdByRepId: repId,
+          // The rep who adds a shop is one of the reps in charge of it.
+          representatives: { create: { representativeId: repId } },
           customerProfile: {
             create: {
               whatsapp: dto.whatsapp,
