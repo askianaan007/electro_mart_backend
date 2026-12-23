@@ -91,6 +91,7 @@ export async function computeDealerWallet(
       standalone: Prisma.Decimal;
       standaloneSettled: Prisma.Decimal;
       refunded: Prisma.Decimal;
+      usedFromPending: Prisma.Decimal;
     }[]
   >`
     SELECT
@@ -103,7 +104,11 @@ export async function computeDealerWallet(
       COALESCE((SELECT SUM(r.amount) FROM "Refund" r
                 WHERE r."dealerId" = ${dealerId} AND r.party = 'DEALER'
                   AND r."cancelledAt" IS NULL
-                  AND NOT (r.mode = 'CHEQUE' AND r."chequeStatus" = 'RETURNED')), 0) AS refunded`;
+                  AND NOT (r.mode = 'CHEQUE' AND r."chequeStatus" = 'RETURNED')), 0) AS refunded,
+      COALESCE((SELECT SUM(u.amount) FROM "DealerCreditUse" u
+                JOIN "Payment" p ON p.id = u."sourcePaymentId"
+                WHERE u."dealerId" = ${dealerId}
+                  AND p.mode = 'CHEQUE' AND p."chequeStatus" = 'PENDING'), 0) AS "usedFromPending"`;
 
   let excessAll = ZERO;
   let excessSettled = ZERO;
@@ -141,9 +146,11 @@ export async function computeDealerWallet(
   const standalone = dec(totals.standalone);
   const refunded = dec(totals.refunded);
   const balance = excessAll.add(standalone).sub(used).sub(refunded);
+  // Credit taken from a still-pending cheque's extra was never part of the
+  // cleared money, so it doesn't use any of it up.
   const spendable = excessSettled
     .add(dec(totals.standaloneSettled))
-    .sub(used)
+    .sub(used.sub(dec(totals.usedFromPending)))
     .sub(refunded);
   const available = max0(Prisma.Decimal.min(balance, spendable));
   return {
@@ -280,4 +287,47 @@ export async function totalDealerWallets(
     total: new Prisma.Decimal(row?.total ?? 0),
     dealers: row?.dealers ?? 0,
   };
+}
+
+/**
+ * How much of one payment's extra (above its invoice) is still free to pay
+ * other invoices: the invoice's excess, at most the payment itself, less what
+ * was already put on other invoices from it. Used when one cheque covers
+ * several invoices, so its extra can be used before the cheque clears.
+ */
+export async function paymentExcessLeft(
+  client: Client,
+  wallet: DealerWallet,
+  payment: { id: string; invoiceId: string | null; amount: Prisma.Decimal },
+): Promise<Prisma.Decimal> {
+  if (!payment.invoiceId) return ZERO;
+  const figures = wallet.invoices.get(payment.invoiceId);
+  if (!figures) return ZERO;
+  // Two payments on one invoice share its extra, so count what was taken
+  // from either of them, and from this one alone.
+  const [fromInvoice, fromPayment] = await Promise.all([
+    client.dealerCreditUse.aggregate({
+      where: {
+        sourcePaymentId: {
+          in: (
+            await client.payment.findMany({
+              where: { invoiceId: payment.invoiceId },
+              select: { id: true },
+            })
+          ).map((p) => p.id),
+        },
+      },
+      _sum: { amount: true },
+    }),
+    client.dealerCreditUse.aggregate({
+      where: { sourcePaymentId: payment.id },
+      _sum: { amount: true },
+    }),
+  ]);
+  return max0(
+    Prisma.Decimal.min(
+      max0(figures.paid.sub(figures.net)).sub(fromInvoice._sum.amount ?? ZERO),
+      payment.amount.sub(fromPayment._sum.amount ?? ZERO),
+    ),
+  );
 }

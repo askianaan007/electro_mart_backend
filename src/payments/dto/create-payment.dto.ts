@@ -1,14 +1,29 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { PaymentMode } from '@prisma/client';
+import { Type } from 'class-transformer';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsDateString,
   IsEnum,
   IsOptional,
   IsString,
   IsUUID,
+  ValidateNested,
 } from 'class-validator';
 import { IsMoneyAmount } from '../../common/decorators/is-money-amount.decorator';
+
+/** Part of a payment's extra put on another unpaid invoice of the same customer. */
+export class ApplyExcessDto {
+  @ApiProperty()
+  @IsUUID()
+  invoiceId: string;
+
+  @ApiProperty({ minimum: 0.01 })
+  @IsMoneyAmount()
+  amount: number;
+}
 
 export class CreatePaymentDto {
   @ApiProperty()
@@ -86,4 +101,16 @@ export class CreatePaymentDto {
   @IsOptional()
   @IsBoolean()
   excessToWallet?: boolean;
+
+  @ApiPropertyOptional({
+    type: [ApplyExcessDto],
+    description:
+      "One cheque for several invoices: puts the extra above this invoice on the customer's other unpaid invoices, even while the cheque is pending. Needs excessToWallet.",
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @ValidateNested({ each: true })
+  @Type(() => ApplyExcessDto)
+  applyExcessTo?: ApplyExcessDto[];
 }

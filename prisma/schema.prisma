@@ -585,7 +585,7 @@ model Payment {
   remarks               String?
   // Crossed cheque (two lines with A/C Payee Only): it can only be paid into
   // the payee's account, not cashed over the counter.
-  chequeCrossed         Boolean     @default(false)
+  chequeCrossed         Boolean       @default(false)
 
   collectionSubmission CollectionSubmission?
 
@@ -602,19 +602,27 @@ model Payment {
 // never touches Liquid Cash or outstandingBalance (the overpayment already
 // lowered that when the money came in).
 model DealerCreditUse {
-  id        String   @id @default(uuid())
-  dealerId  String
-  dealer    Dealer   @relation(fields: [dealerId], references: [id], onDelete: Restrict)
-  invoiceId String
-  invoice   Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
-  amount    Decimal
-  note      String?
-  adminId   String
-  admin     Admin    @relation(fields: [adminId], references: [id], onDelete: Restrict)
-  createdAt DateTime @default(now())
+  id              String   @id @default(uuid())
+  dealerId        String
+  dealer          Dealer   @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  invoiceId       String
+  invoice         Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  amount          Decimal
+  note            String?
+  adminId         String
+  admin           Admin    @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  createdAt       DateTime @default(now())
+  // The cheque whose extra paid this, when one cheque covers several
+  // invoices (e.g. a 4000 cheque for a 3800 invoice puts 200 on another).
+  // Such credit can be used while the cheque is still pending, and is taken
+  // off again if the bank returns it. No foreign key: a deleted payment is
+  // restored with its old id, and deleting one whose extra was used is
+  // refused by assertWalletNotOverdrawn anyway.
+  sourcePaymentId String?
 
   @@index([dealerId])
   @@index([invoiceId])
+  @@index([sourcePaymentId])
 }
 
 // Undo history for admin corrections on the Payments screen. Every edit,
