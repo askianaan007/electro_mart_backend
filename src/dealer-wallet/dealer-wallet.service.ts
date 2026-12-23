@@ -14,6 +14,7 @@ import {
 import {
   computeDealerWallet,
   lockDealerRow,
+  paymentExcessLeft,
 } from '../common/utils/dealer-wallet';
 
 /**
@@ -23,6 +24,8 @@ import {
  * invoice but is not new money, so Liquid Cash and the dealer's outstanding
  * balance stay as they are (the overpayment already counted when received).
  */
+const max0Str = (d: Prisma.Decimal) => Prisma.Decimal.max(0, d).toFixed(2);
+
 @Injectable()
 export class DealerWalletService {
   constructor(
@@ -44,6 +47,44 @@ export class DealerWalletService {
         orderBy: { createdAt: 'desc' },
       }),
     ]);
+    // Payments whose extra can still pay other invoices, cheques included
+    // while pending: one cheque covering several invoices.
+    const sourcePayments = wallet.sources.length
+      ? await this.prisma.payment.findMany({
+          where: {
+            invoiceId: { in: wallet.sources.map((x) => x.invoiceId) },
+            NOT: { mode: 'CHEQUE', chequeStatus: 'RETURNED' },
+          },
+          select: {
+            id: true,
+            invoiceId: true,
+            amount: true,
+            mode: true,
+            chequeStatus: true,
+            chequeNumber: true,
+            bankName: true,
+            paymentDate: true,
+            invoice: { select: { invoiceNumber: true } },
+          },
+          orderBy: { paymentDate: 'desc' },
+        })
+      : [];
+    const paymentSources = (
+      await Promise.all(
+        sourcePayments.map(async (p) => ({
+          paymentId: p.id,
+          invoiceId: p.invoiceId,
+          invoiceNumber: p.invoice?.invoiceNumber ?? '',
+          mode: p.mode,
+          chequeStatus: p.chequeStatus,
+          chequeNumber: p.chequeNumber,
+          bankName: p.bankName,
+          paymentDate: p.paymentDate,
+          amount: p.amount.toNumber(),
+          left: (await paymentExcessLeft(this.prisma, wallet, p)).toNumber(),
+        })),
+      )
+    ).filter((p) => p.left > 0);
     return {
       dealerId,
       balance: wallet.balance.toNumber(),
@@ -58,8 +99,10 @@ export class DealerWalletService {
         excess: s.excess.toNumber(),
         pending: s.pending.toNumber(),
       })),
+      paymentSources,
       uses: uses.map((u) => ({
         id: u.id,
+        sourcePaymentId: u.sourcePaymentId,
         invoiceId: u.invoiceId,
         invoiceNumber: u.invoice.invoiceNumber,
         amount: u.amount.toNumber(),
@@ -74,9 +117,19 @@ export class DealerWalletService {
     amount: number,
     adminId: string,
     note?: string,
+    sourcePaymentId?: string,
   ) {
     return this.prisma.$transaction(
-      (tx) => this.useCreditInTransaction(tx, invoiceId, amount, adminId, note),
+      (tx) =>
+        this.useCreditInTransaction(
+          tx,
+          invoiceId,
+          amount,
+          adminId,
+          note,
+          false,
+          sourcePaymentId,
+        ),
       TRANSACTION_OPTIONS,
     );
   }
@@ -90,6 +143,12 @@ export class DealerWalletService {
     note?: string,
     /** Order creation: use at most what the new invoice comes to (the form's estimate may differ by rounding). */
     upToDue = false,
+    /**
+     * Pay from this payment's extra (one cheque covering several invoices).
+     * Allowed while the cheque is still pending; taken off again if it is
+     * returned (see PaymentsService.updateChequeStatus).
+     */
+    sourcePaymentId?: string,
   ) {
     let amount = new Prisma.Decimal(rawAmount);
     if (!amount.greaterThan(0)) {
@@ -110,7 +169,55 @@ export class DealerWalletService {
       amount = due;
     }
 
-    if (amount.greaterThan(wallet.available)) {
+    let source: {
+      id: string;
+      amount: Prisma.Decimal;
+      chequeNumber: string | null;
+      invoiceId: string | null;
+      invoice: { invoiceNumber: string } | null;
+    } | null = null;
+    if (sourcePaymentId) {
+      const payment = await tx.payment.findUnique({
+        where: { id: sourcePaymentId },
+        select: {
+          id: true,
+          dealerId: true,
+          amount: true,
+          mode: true,
+          chequeStatus: true,
+          chequeNumber: true,
+          invoiceId: true,
+          invoice: { select: { invoiceNumber: true } },
+        },
+      });
+      if (!payment || payment.dealerId !== invoice.dealerId) {
+        throw new NotFoundException('Payment not found');
+      }
+      if (payment.invoiceId === invoiceId) {
+        throw new BadRequestException(
+          'Choose another invoice, not the one this payment is for',
+        );
+      }
+      if (payment.mode === 'CHEQUE' && payment.chequeStatus === 'RETURNED') {
+        throw new BadRequestException(
+          'This cheque was returned, so its extra cannot be used',
+        );
+      }
+      const left = await paymentExcessLeft(tx, wallet, payment);
+      if (amount.greaterThan(left)) {
+        throw new BadRequestException(
+          left.greaterThan(0)
+            ? `Only ${left.toFixed(2)} of this payment's extra is left to use`
+            : 'Nothing of this payment is left over to use',
+        );
+      }
+      if (amount.greaterThan(wallet.balance)) {
+        throw new BadRequestException(
+          `The dealer's wallet has ${max0Str(wallet.balance)} in it`,
+        );
+      }
+      source = payment;
+    } else if (amount.greaterThan(wallet.available)) {
       throw new BadRequestException(
         wallet.pending.greaterThan(0) &&
           amount.lessThanOrEqualTo(wallet.balance)
@@ -132,8 +239,13 @@ export class DealerWalletService {
         dealerId: invoice.dealerId,
         invoiceId,
         amount,
-        note: note?.trim() || null,
+        note:
+          note?.trim() ||
+          (source
+            ? `From ${source.chequeNumber ? `cheque ${source.chequeNumber}` : 'the payment'} on invoice ${source.invoice?.invoiceNumber ?? ''}`.trim()
+            : null),
         adminId,
+        sourcePaymentId: source?.id ?? null,
       },
     });
     // Same rule as recomputeInvoicePaymentStatus(), from figures already read.
@@ -151,7 +263,9 @@ export class DealerWalletService {
       adminId,
       action: 'USED_WALLET_CREDIT',
       targetId: use.id,
-      details: `Used ${amount.toString()} of wallet credit on invoice ${invoice.invoiceNumber} (${wallet.available.sub(amount).toString()} left)`,
+      details: source
+        ? `Used ${amount.toString()} of the extra on ${source.chequeNumber ? `cheque ${source.chequeNumber}` : 'a payment'} (invoice ${source.invoice?.invoiceNumber ?? ''}) for invoice ${invoice.invoiceNumber}`
+        : `Used ${amount.toString()} of wallet credit on invoice ${invoice.invoiceNumber} (${wallet.available.sub(amount).toString()} left)`,
     });
     return use;
   }

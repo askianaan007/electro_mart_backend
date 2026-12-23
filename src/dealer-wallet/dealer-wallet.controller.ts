@@ -43,7 +43,13 @@ export class DealerWalletController {
     @Body() dto: UseWalletCreditDto,
     @CurrentUser('sub') adminId: string,
   ) {
-    return this.walletService.useCredit(id, dto.amount, adminId, dto.note);
+    return this.walletService.useCredit(
+      id,
+      dto.amount,
+      adminId,
+      dto.note,
+      dto.sourcePaymentId,
+    );
   }
 
   @Delete('wallet-credit/:id')

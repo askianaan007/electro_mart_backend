@@ -15,6 +15,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
+import { DealerWalletService } from '../dealer-wallet/dealer-wallet.service';
 import { CreatePaymentDto } from './dto/create-payment.dto';
 import { UpdatePaymentDto } from './dto/update-payment.dto';
 import { QueryPaymentDto } from './dto/query-payment.dto';
@@ -50,6 +51,18 @@ const UNDOABLE_ACTIONS = ['UPDATED', 'CHEQUE_STATUS', 'DELETED'];
 import { businessDateRange } from '../common/utils/business-date';
 
 const ZERO = new Prisma.Decimal(0);
+
+/** Credit a cheque put on another invoice, kept while the cheque is RETURNED. */
+type LinkedCreditUse = {
+  id: string;
+  dealerId: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  amount: string;
+  note: string | null;
+  adminId: string;
+  createdAt: string;
+};
 
 /** The parts of a payment that decide whether, and how much, it counts. */
 type PaymentEffect = {
@@ -150,7 +163,106 @@ export class PaymentsService {
   constructor(
     private prisma: PrismaService,
     private activityLogService: ActivityLogService,
+    private walletService: DealerWalletService,
   ) {}
+
+  /**
+   * One cheque for several invoices: credit it put on other invoices is
+   * taken off while the bank has it as RETURNED, and put back when it is
+   * presented again (or the change is undone). The list is kept in the
+   * payment's revision, so a later change finds the latest one.
+   */
+  private async takeOffLinkedCredit(
+    tx: Prisma.TransactionClient,
+    paymentId: string,
+  ): Promise<LinkedCreditUse[]> {
+    const uses = await tx.dealerCreditUse.findMany({
+      where: { sourcePaymentId: paymentId },
+      include: { invoice: { select: { invoiceNumber: true } } },
+      orderBy: { invoiceId: 'asc' },
+    });
+    for (const use of uses) {
+      await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${use.invoiceId} FOR UPDATE`;
+    }
+    if (uses.length) {
+      await tx.dealerCreditUse.deleteMany({
+        where: { id: { in: uses.map((u) => u.id) } },
+      });
+      for (const invoiceId of new Set(uses.map((u) => u.invoiceId))) {
+        await recomputeInvoicePaymentStatus(tx, invoiceId);
+      }
+    }
+    return uses.map((u) => ({
+      id: u.id,
+      dealerId: u.dealerId,
+      invoiceId: u.invoiceId,
+      invoiceNumber: u.invoice.invoiceNumber,
+      amount: u.amount.toString(),
+      note: u.note,
+      adminId: u.adminId,
+      createdAt: u.createdAt.toISOString(),
+    }));
+  }
+
+  /** The credit last taken off for this cheque, if any. Locks those invoices. */
+  private async linkedCreditTakenOff(
+    tx: Prisma.TransactionClient,
+    paymentId: string,
+  ): Promise<LinkedCreditUse[]> {
+    const [row] = await tx.$queryRaw<{ list: LinkedCreditUse[] }[]>`
+      SELECT snapshot -> 'linkedCreditUses' AS list FROM "PaymentRevision"
+      WHERE "paymentId" = ${paymentId} AND snapshot ? 'linkedCreditUses'
+      ORDER BY "createdAt" DESC LIMIT 1`;
+    const list = row?.list ?? [];
+    for (const invoiceId of [...new Set(list.map((u) => u.invoiceId))].sort()) {
+      await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${invoiceId} FOR UPDATE`;
+    }
+    return list;
+  }
+
+  /** Puts taken-off credit back, as far as each invoice still owes it. */
+  private async putBackLinkedCredit(
+    tx: Prisma.TransactionClient,
+    paymentId: string,
+    list: LinkedCreditUse[],
+  ): Promise<string[]> {
+    const notes: string[] = [];
+    for (const use of list) {
+      const exists = await tx.dealerCreditUse.findUnique({
+        where: { id: use.id },
+      });
+      if (exists) continue;
+      const invoice = await tx.invoice.findUnique({
+        where: { id: use.invoiceId },
+        include: { payments: true },
+      });
+      if (!invoice) continue;
+      const due = invoice.grandTotal
+        .sub(await computeReturnedAmount(tx, invoice.orderId))
+        .sub(computeEffectivePaid(invoice.payments))
+        .sub(await computeCreditUsed(tx, invoice.id));
+      const amount = Prisma.Decimal.min(new Prisma.Decimal(use.amount), due);
+      if (!amount.greaterThan(0)) {
+        notes.push(`${use.invoiceNumber} not put back (already paid)`);
+        continue;
+      }
+      await tx.dealerCreditUse.create({
+        data: {
+          id: use.id,
+          dealerId: use.dealerId,
+          invoiceId: use.invoiceId,
+          amount,
+          note: use.note,
+          adminId: use.adminId,
+          createdAt: new Date(use.createdAt),
+          sourcePaymentId: paymentId,
+        },
+      });
+      notes.push(`${amount.toString()} back on ${use.invoiceNumber}`);
+      await recomputeInvoicePaymentStatus(tx, use.invoiceId);
+    }
+    return notes;
+  }
 
   private validateChequeFields(dto: {
     mode: string;
@@ -239,6 +351,37 @@ export class PaymentsService {
       );
     }
 
+    // One cheque for several invoices: the extra pays the customer's other
+    // invoices now, even while the cheque is pending.
+    const spread = dto.applyExcessTo ?? [];
+    if (spread.length) {
+      const ids = spread.map((t) => t.invoiceId);
+      if (new Set(ids).size !== ids.length || ids.includes(invoice.id)) {
+        throw new BadRequestException(
+          'Choose each other invoice once, and not this one',
+        );
+      }
+      const total = spread.reduce(
+        (sum, t) => sum.add(new Prisma.Decimal(t.amount)),
+        ZERO,
+      );
+      if (total.greaterThan(Prisma.Decimal.max(ZERO, excess))) {
+        throw new BadRequestException(
+          `Only ${Prisma.Decimal.max(ZERO, excess).toFixed(2)} is over this invoice, so no more can go on other invoices`,
+        );
+      }
+      // Lock them now, before the dealer row: invoice → dealer order.
+      for (const id of [...ids].sort()) {
+        await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${id} FOR UPDATE`;
+      }
+      const others = await tx.invoice.count({
+        where: { id: { in: ids }, dealerId: invoice.dealerId },
+      });
+      if (others !== ids.length) {
+        throw new BadRequestException("Other invoices must be this customer's");
+      }
+    }
+
     const payment = await tx.payment.create({
       data: {
         invoiceId: dto.invoiceId,
@@ -275,6 +418,18 @@ export class PaymentsService {
       where: { id: invoice.dealerId },
       data: { outstandingBalance: { decrement: amount } },
     });
+
+    for (const target of spread) {
+      await this.walletService.useCreditInTransaction(
+        tx,
+        target.invoiceId,
+        target.amount,
+        adminId,
+        undefined,
+        false,
+        payment.id,
+      );
+    }
 
     await this.activityLogService.log(tx, {
       adminId,
@@ -473,6 +628,19 @@ export class PaymentsService {
         payment.chequeStatusUpdatedAt,
       );
 
+      // Credit this cheque put on other invoices: off while RETURNED, back
+      // when presented again.
+      const goesReturned =
+        status === 'RETURNED' && payment.chequeStatus !== 'RETURNED';
+      const leavesReturned =
+        payment.chequeStatus === 'RETURNED' && status !== 'RETURNED';
+      const takenOff = goesReturned
+        ? await this.takeOffLinkedCredit(tx, paymentId)
+        : null;
+      const toPutBack = leavesReturned
+        ? await this.linkedCreditTakenOff(tx, paymentId)
+        : [];
+
       // A re-presented cheque that would now overpay (the invoice was paid
       // some other way meanwhile) is refused unless the admin confirms the
       // extra goes to the dealer's wallet — never moved there silently.
@@ -482,7 +650,8 @@ export class PaymentsService {
           payment.invoice,
           paymentId,
           { amount: payment.amount, mode: payment.mode, chequeStatus: status },
-          excessToWallet,
+          // Its extra already has a place: the other invoices it paid.
+          excessToWallet || toPutBack.length > 0,
         );
       }
 
@@ -492,6 +661,17 @@ export class PaymentsService {
         'CHEQUE_STATUS',
         adminId,
       );
+      if (takenOff) {
+        await tx.paymentRevision.update({
+          where: { id: revision.id },
+          data: {
+            snapshot: {
+              ...(revision.snapshot as Prisma.JsonObject),
+              linkedCreditUses: takenOff,
+            },
+          },
+        });
+      }
 
       const updated = await tx.payment.update({
         where: { id: paymentId },
@@ -502,6 +682,7 @@ export class PaymentsService {
         before: payment,
         after: updated,
       });
+      const putBack = await this.putBackLinkedCredit(tx, paymentId, toPutBack);
       // A bounce is what the bank did — record it even if the wallet credit
       // it funded was already spent (the wallet then shows as overdrawn).
       if (status !== 'RETURNED') {
@@ -512,7 +693,12 @@ export class PaymentsService {
         adminId,
         action: 'UPDATED_PAYMENT_CHEQUE_STATUS',
         targetId: paymentId,
-        details: `Cheque ${payment.chequeNumber ?? payment.reference ?? paymentId} changed from ${payment.chequeStatus} to ${status}`,
+        details:
+          `Cheque ${payment.chequeNumber ?? payment.reference ?? paymentId} changed from ${payment.chequeStatus} to ${status}` +
+          (takenOff?.length
+            ? `; taken off other invoices: ${takenOff.map((u) => `${u.amount} on ${u.invoiceNumber}`).join(', ')}`
+            : '') +
+          (putBack.length ? `; ${putBack.join(', ')}` : ''),
       });
 
       return { ...updated, lastChange: lastChangeOf(revision) };
@@ -583,6 +769,23 @@ export class PaymentsService {
         );
       }
 
+      // Undoing a cheque status change moves it into or out of RETURNED too:
+      // the credit it put on other invoices follows, as in updateChequeStatus.
+      const undoGoesReturned =
+        !!current &&
+        restored.chequeStatus === 'RETURNED' &&
+        current.chequeStatus !== 'RETURNED';
+      const undoLeavesReturned =
+        !!current &&
+        current.chequeStatus === 'RETURNED' &&
+        restored.chequeStatus !== 'RETURNED';
+      const undoTakenOff = undoGoesReturned
+        ? await this.takeOffLinkedCredit(tx, paymentId)
+        : null;
+      const undoToPutBack = undoLeavesReturned
+        ? await this.linkedCreditTakenOff(tx, paymentId)
+        : [];
+
       // Undo puts back a state that was already accepted — including an
       // overpayment the admin sent to the wallet — so it may exceed the
       // balance only if nothing else on the invoice changed since. Otherwise
@@ -611,7 +814,10 @@ export class PaymentsService {
           action: current ? 'UNDO' : 'RESTORED',
           adminId,
           snapshot: current
-            ? toSnapshot(current)
+            ? {
+                ...toSnapshot(current),
+                ...(undoTakenOff && { linkedCreditUses: undoTakenOff }),
+              }
             : { id: paymentId, absent: true },
         },
       });
@@ -656,6 +862,7 @@ export class PaymentsService {
         before: current,
         after: result,
       });
+      await this.putBackLinkedCredit(tx, paymentId, undoToPutBack);
       await assertWalletNotOverdrawn(tx, restored.dealerId);
 
       await tx.paymentRevision.update({
