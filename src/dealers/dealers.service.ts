@@ -30,6 +30,23 @@ const ZERO = new Prisma.Decimal(0);
 
 const PASSWORD_SALT_ROUNDS = 10;
 
+/** The representatives in charge of a customer, by name. */
+const REPRESENTATIVE_INCLUDE = {
+  representatives: {
+    select: {
+      representative: {
+        select: { id: true, name: true, phone: true, status: true },
+      },
+    },
+    orderBy: { representative: { name: 'asc' } },
+  },
+} satisfies Prisma.DealerInclude;
+
+/** Customers no representative looks after. */
+const WITHOUT_REPRESENTATIVE: Prisma.DealerWhereInput = {
+  representatives: { none: {} },
+};
+
 @Injectable()
 export class DealersService {
   constructor(
@@ -37,6 +54,21 @@ export class DealersService {
     private activityLogService: ActivityLogService,
     private mailer: MailerService,
   ) {}
+
+  /** The representatives a customer is given to, in name order; refuses an unknown id. */
+  private async representativesFor(ids: string[] | undefined) {
+    const unique = [...new Set(ids ?? [])];
+    if (unique.length === 0) return [];
+    const reps = await this.prisma.representative.findMany({
+      where: { id: { in: unique } },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
+    if (reps.length !== unique.length) {
+      throw new NotFoundException('Representative not found');
+    }
+    return reps;
+  }
 
   async create(dto: CreateDealerDto, adminId: string) {
     const existingUsername = await this.prisma.dealer.findUnique({
@@ -51,6 +83,10 @@ export class DealersService {
       });
       if (existingEmail) throw new ConflictException('Email already in use');
     }
+
+    const representatives = await this.representativesFor(
+      dto.representativeIds,
+    );
 
     const tempPassword = dto.password ?? generateTempPassword();
     const hashed = await bcrypt.hash(tempPassword, PASSWORD_SALT_ROUNDS);
@@ -69,6 +105,13 @@ export class DealersService {
           creditLimit: dto.creditLimit ?? 0,
           unlimitedCredit: dto.unlimitedCredit ?? false,
           status: dto.status ?? AccountStatus.ACTIVE,
+          ...(representatives.length > 0 && {
+            representatives: {
+              create: representatives.map((rep) => ({
+                representativeId: rep.id,
+              })),
+            },
+          }),
         },
         omit: { password: true },
       });
@@ -77,7 +120,11 @@ export class DealersService {
         adminId,
         action: 'CREATED_DEALER',
         targetId: created.id,
-        details: `Created dealer ${created.businessName} (${created.username})`,
+        details: `Created dealer ${created.businessName} (${created.username})${
+          representatives.length
+            ? `, representatives ${representatives.map((r) => r.name).join(', ')}`
+            : ''
+        }`,
       });
 
       return created;
@@ -102,8 +149,20 @@ export class DealersService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
+    const repFilter: Prisma.DealerWhereInput | undefined =
+      query.representativeId === 'none'
+        ? WITHOUT_REPRESENTATIVE
+        : query.representativeId
+          ? {
+              representatives: {
+                some: { representativeId: query.representativeId },
+              },
+            }
+          : undefined;
+
     const where: Prisma.DealerWhereInput = {
       status: query.status,
+      ...(repFilter && { AND: [repFilter] }),
       ...(query.search && {
         OR: [
           { businessName: { contains: query.search, mode: 'insensitive' } },
@@ -118,6 +177,7 @@ export class DealersService {
       this.prisma.dealer.findMany({
         where,
         omit: { password: true },
+        include: REPRESENTATIVE_INCLUDE,
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
@@ -126,17 +186,22 @@ export class DealersService {
     ]);
 
     const pending = await this.pendingInvoiceTotals(data.map((d) => d.id));
-    const rows = data.map((dealer) => {
+    const rows = data.map(({ representatives, ...dealer }) => {
       const pendingInvoices = pending.get(dealer.id) ?? ZERO;
       return {
         ...dealer,
+        representatives: representatives.map((r) => r.representative),
         pendingInvoices,
         balance: dealer.outstandingBalance.add(pendingInvoices),
       };
     });
+    const [totals, counts] = await Promise.all([
+      this.balanceTotals(),
+      this.customerCounts(),
+    ]);
     return {
       ...paginate(rows, total, page, limit),
-      totals: await this.balanceTotals(),
+      totals: { ...totals, ...counts },
     };
   }
 
@@ -152,6 +217,16 @@ export class DealersService {
       _sum: { totalAmount: true },
     });
     return new Map(sums.map((s) => [s.dealerId, s._sum.totalAmount ?? ZERO]));
+  }
+
+  /** Across every customer: how many, how many active, how many have no representative. */
+  private async customerCounts() {
+    const [customers, active, withoutRep] = await this.prisma.$transaction([
+      this.prisma.dealer.count(),
+      this.prisma.dealer.count({ where: { status: AccountStatus.ACTIVE } }),
+      this.prisma.dealer.count({ where: WITHOUT_REPRESENTATIVE }),
+    ]);
+    return { customers, active, withoutRep };
   }
 
   /** Across every dealer: what is owed to us, and what we hold as their credit. */
@@ -170,11 +245,13 @@ export class DealersService {
   }
 
   async findOne(id: string) {
-    const dealer = await this.prisma.dealer.findUnique({
+    const found = await this.prisma.dealer.findUnique({
       where: { id },
       omit: { password: true },
+      include: REPRESENTATIVE_INCLUDE,
     });
-    if (!dealer) throw new NotFoundException('Dealer not found');
+    if (!found) throw new NotFoundException('Dealer not found');
+    const { representatives, ...dealer } = found;
 
     const [totalOrders, completedOrdersAgg, totalInvoices] =
       await this.prisma.$transaction([
@@ -190,6 +267,7 @@ export class DealersService {
       (await this.pendingInvoiceTotals([id])).get(id) ?? ZERO;
     return {
       ...dealer,
+      representatives: representatives.map((r) => r.representative),
       pendingInvoices,
       balance: dealer.outstandingBalance.add(pendingInvoices),
       summary: {
@@ -201,7 +279,12 @@ export class DealersService {
   }
 
   async update(id: string, dto: UpdateDealerDto, adminId: string) {
-    await this.findOne(id);
+    const before = await this.findOne(id);
+    // undefined leaves the representatives as they are; [] removes them all.
+    const changeReps = dto.representativeIds !== undefined;
+    const representatives = changeReps
+      ? await this.representativesFor(dto.representativeIds)
+      : [];
 
     if (dto.username) {
       const existing = await this.prisma.dealer.findUnique({
@@ -243,11 +326,30 @@ export class DealersService {
         omit: { password: true },
       });
 
+      let repNote = '';
+      const sameReps =
+        representatives.map((r) => r.id).join() ===
+        before.representatives.map((r) => r.id).join();
+      if (changeReps && !sameReps) {
+        await tx.dealerRepresentative.deleteMany({ where: { dealerId: id } });
+        if (representatives.length > 0) {
+          await tx.dealerRepresentative.createMany({
+            data: representatives.map((rep) => ({
+              dealerId: id,
+              representativeId: rep.id,
+            })),
+          });
+        }
+        repNote = representatives.length
+          ? `, representatives ${representatives.map((r) => r.name).join(', ')}`
+          : ', representatives removed';
+      }
+
       await this.activityLogService.log(tx, {
         adminId,
         action: 'UPDATED_DEALER',
         targetId: dealer.id,
-        details: `Updated dealer ${dealer.businessName}`,
+        details: `Updated dealer ${dealer.businessName}${repNote}`,
       });
 
       return dealer;

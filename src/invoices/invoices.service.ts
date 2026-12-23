@@ -267,6 +267,10 @@ export class InvoicesService {
             businessName: true,
             ownerName: true,
             phone: true,
+            // So the dues PDF can be cut to one representative's customers.
+            representatives: {
+              select: { representative: { select: { id: true, name: true } } },
+            },
           },
         },
         order: { select: { deliveredAt: true } },
@@ -288,7 +292,15 @@ export class InvoicesService {
         {
           invoiceId: invoice.id,
           invoiceNumber: invoice.invoiceNumber,
-          dealer: invoice.dealer,
+          dealer: {
+            id: invoice.dealer.id,
+            businessName: invoice.dealer.businessName,
+            ownerName: invoice.dealer.ownerName,
+            phone: invoice.dealer.phone,
+            representatives: invoice.dealer.representatives.map(
+              (r) => r.representative,
+            ),
+          },
           invoiceDate: invoice.createdAt,
           deliveredAt: invoice.order.deliveredAt,
           amount: invoice.netGrandTotal.toNumber(),

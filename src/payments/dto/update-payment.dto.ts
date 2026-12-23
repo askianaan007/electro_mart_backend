@@ -39,6 +39,14 @@ export class UpdatePaymentDto {
 
   @ApiPropertyOptional({
     description:
+      'Cheque only: crossed with A/C Payee Only, so it can only be deposited',
+  })
+  @IsOptional()
+  @IsBoolean()
+  chequeCrossed?: boolean;
+
+  @ApiPropertyOptional({
+    description:
       'Required when mode is CHEQUE: the date printed on the cheque (may be post-dated)',
   })
   @IsOptional()

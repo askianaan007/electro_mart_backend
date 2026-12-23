@@ -201,9 +201,24 @@ model Dealer {
   notes                 CustomerNote[]
   drafts                RepOrderDraft[]
   collectionSubmissions CollectionSubmission[]
+  /// Representatives in charge of this customer, chosen by an admin. A customer can have several.
+  representatives       DealerRepresentative[]
 
   @@index([status])
   @@index([source])
+}
+
+/// Which representatives look after a customer. Set by an admin on the customer
+/// form; CustomerProfile.assignedRepId stays as the rep portal uses it.
+model DealerRepresentative {
+  dealerId         String
+  dealer           Dealer         @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  representativeId String
+  representative   Representative @relation(fields: [representativeId], references: [id], onDelete: Cascade)
+  createdAt        DateTime       @default(now())
+
+  @@id([dealerId, representativeId])
+  @@index([representativeId])
 }
 
 model Category {
@@ -568,6 +583,9 @@ model Payment {
   chequeDate            DateTime?
   collectedDate         DateTime?
   remarks               String?
+  // Crossed cheque (two lines with A/C Payee Only): it can only be paid into
+  // the payee's account, not cashed over the counter.
+  chequeCrossed         Boolean     @default(false)
 
   collectionSubmission CollectionSubmission?
 
@@ -800,6 +818,7 @@ model Representative {
   settlements           RepresentativeSettlement[]
   collectionSubmissions CollectionSubmission[]
   draftsCreated         RepOrderDraft[]
+  customersInCharge     DealerRepresentative[]
 
   @@index([status])
 }

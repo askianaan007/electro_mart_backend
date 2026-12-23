@@ -14,6 +14,7 @@ import {
 } from '../common/utils/business-date';
 import { sqlUtc } from '../common/utils/sql-time';
 import { totalDealerWallets } from '../common/utils/dealer-wallet';
+import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 
 // Supplier balance rules live in common/utils/supplier-balance.ts. Note the
 // timing differs from Liquid Cash on purpose: a settlement cheque reduces
@@ -101,7 +102,10 @@ export class CreditBalanceService {
           pendingChequeSettlements: toNumber(pendingChequeAgg._sum.amount),
         };
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      {
+        ...TRANSACTION_OPTIONS,
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead,
+      },
     );
   }
 

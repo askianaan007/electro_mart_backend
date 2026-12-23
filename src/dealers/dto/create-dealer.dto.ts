@@ -1,12 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { AccountStatus } from '@prisma/client';
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsEmail,
   IsEnum,
   IsNumber,
   IsOptional,
   IsString,
+  IsUUID,
   Min,
   MaxLength,
   MinLength,
@@ -70,6 +73,17 @@ export class CreateDealerDto {
   @IsOptional()
   @IsBoolean()
   unlimitedCredit?: boolean;
+
+  @ApiPropertyOptional({
+    type: [String],
+    description:
+      'Representatives in charge of this customer. On update the list replaces the old one; [] removes them all.',
+  })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsUUID('all', { each: true })
+  representativeIds?: string[];
 
   @ApiPropertyOptional({ enum: AccountStatus, default: AccountStatus.ACTIVE })
   @IsOptional()

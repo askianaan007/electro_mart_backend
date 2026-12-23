@@ -53,6 +53,7 @@ import {
   loadLinked,
   loadLinkedKeys,
 } from './cheque-flow.sources';
+import { bankGroupKey, bankGroupLabel } from '../common/utils/bank-names';
 
 /** One row as a groupBy-shaped value for summarise() / buildTimeline(). */
 const asGroup = (r: FlowRow) => ({
@@ -407,7 +408,13 @@ export class ChequeFlowService {
     const customers = side('RECEIVABLE');
     const payees = side('PAYABLE');
     return {
-      banks: pick(rows.map((r) => ({ key: r.bankKey, name: r.bankName }))),
+      // Every spelling of a bank is one option, named as in the bank list.
+      banks: pick(
+        rows.map((r) => ({
+          key: bankGroupKey(r.bankName),
+          name: bankGroupLabel(r.bankName) ?? cleanText(r.bankName),
+        })),
+      ),
       customers,
       suppliers: payees,
       // For autocomplete only: names already used come first.
@@ -750,7 +757,10 @@ export class ChequeFlowService {
       return false;
     }
     if (filters.direction && row.direction !== filters.direction) return false;
-    if (filters.bank?.trim() && row.bankKey !== nameKey(filters.bank)) {
+    if (
+      filters.bank?.trim() &&
+      bankGroupKey(row.bankName) !== bankGroupKey(filters.bank)
+    ) {
       return false;
     }
     // Customer/supplier filters each narrow only their own side.
