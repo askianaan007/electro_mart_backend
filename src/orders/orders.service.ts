@@ -22,6 +22,7 @@ import { QueryOrderDto } from './dto/query-order.dto';
 import { UpdateOrderItemsDto } from './dto/update-order-items.dto';
 import { UpdateOrderDto } from './dto/update-order.dto';
 import { paginate } from '../common/utils/paginate';
+import { serialsMissingByOrder } from '../common/utils/serials-missing';
 import {
   isLatestSequenceNumber,
   nextSequenceNumber,
@@ -951,8 +952,18 @@ export class OrdersService {
   async findAllForAdmin(query: QueryOrderDto) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
+    const missingIds = query.missingSerials
+      ? [
+          ...(
+            await serialsMissingByOrder(this.prisma, {
+              dealerId: query.dealerId,
+            })
+          ).keys(),
+        ]
+      : null;
 
     const where: Prisma.OrderWhereInput = {
+      ...(missingIds && { id: { in: missingIds } }),
       status: query.status,
       dealerId: query.dealerId,
       ...((query.dateFrom || query.dateTo) && {
@@ -980,8 +991,16 @@ export class OrdersService {
       }),
       this.prisma.order.count({ where }),
     ]);
+    const missing = await serialsMissingByOrder(this.prisma, {
+      orderIds: data.map((o) => o.id),
+    });
 
-    return paginate(data, total, page, limit);
+    return paginate(
+      data.map((o) => ({ ...o, serialsMissing: missing.get(o.id) ?? 0 })),
+      total,
+      page,
+      limit,
+    );
   }
 
   async findAllForDealer(dealerId: string, query: QueryOrderDto) {

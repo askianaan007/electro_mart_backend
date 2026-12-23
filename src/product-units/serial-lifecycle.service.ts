@@ -704,9 +704,13 @@ export class SerialLifecycleService {
       productId,
       serials: unknown,
       source: ProductUnitSource.OPENING_STOCK,
-      receivedAt: new Date(),
+      // Already with the customer: it was in stock no later than the sale, so the
+      // history reads in order instead of "received today, sold months ago".
+      receivedAt: delivered ? this.saleDateOf(order) : new Date(),
       adminId,
-      reason: `Registered while scanning order ${order.orderNumber}`,
+      reason: delivered
+        ? `Sold on order ${order.orderNumber} before serials were kept, serial added later`
+        : `Registered while scanning order ${order.orderNumber}`,
       skipShelfCheck: true,
     });
 

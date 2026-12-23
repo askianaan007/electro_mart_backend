@@ -1,6 +1,13 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { PaymentStatus } from '@prisma/client';
-import { IsDateString, IsIn, IsOptional, IsUUID } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsDateString,
+  IsIn,
+  IsOptional,
+  IsUUID,
+} from 'class-validator';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 
 /** Not stored: a PAID invoice whose cleared money does not yet cover it. */
@@ -35,4 +42,17 @@ export class QueryInvoiceDto extends PaginationQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Admin only: only invoices whose order has tracked units without a serial',
+  })
+  @IsOptional()
+  // Read the raw value: implicit conversion would turn the string 'false' into true.
+  @Transform(
+    ({ obj, key }: { obj: Record<string, unknown>; key: string }) =>
+      obj[key] === true || obj[key] === 'true',
+  )
+  @IsBoolean()
+  missingSerials?: boolean;
 }
