@@ -18,6 +18,7 @@ import { ActivityLogService } from '../activity-log/activity-log.service';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 import { paginate } from '../common/utils/paginate';
 import {
+  SERIAL_MAX_LENGTH,
   checkSerialFormat,
   normalizeSerial,
   normalizeSerialList,
@@ -483,7 +484,19 @@ export class ProductUnitsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const searchKey = query.search?.replace(/\s+/g, '').toUpperCase();
+    const search = query.search?.trim();
+    const now = new Date();
+    const soon = new Date(now.getTime() + 30 * 86_400_000);
+    const warrantyWhere: Prisma.ProductUnitWhereInput | undefined =
+      query.warranty === 'ACTIVE'
+        ? { warrantyExpiresAt: { gte: now } }
+        : query.warranty === 'ENDING'
+          ? { warrantyExpiresAt: { gte: now, lte: soon } }
+          : query.warranty === 'EXPIRED'
+            ? { warrantyExpiresAt: { lt: now } }
+            : undefined;
     const where: Prisma.ProductUnitWhereInput = {
+      ...warrantyWhere,
       ...(query.productId && { productId: query.productId }),
       ...(query.status && { status: query.status }),
       ...(query.condition && { condition: query.condition }),
@@ -493,7 +506,20 @@ export class ProductUnitsService {
         OR: [
           { serialKey: { contains: searchKey } },
           {
-            product: { name: { contains: query.search, mode: 'insensitive' } },
+            product: { name: { contains: search, mode: 'insensitive' } },
+          },
+          {
+            product: {
+              productCode: { contains: searchKey, mode: 'insensitive' },
+            },
+          },
+          { order: { orderNumber: { contains: search, mode: 'insensitive' } } },
+          {
+            order: {
+              dealer: {
+                businessName: { contains: search, mode: 'insensitive' },
+              },
+            },
           },
         ],
       }),
@@ -530,6 +556,77 @@ export class ProductUnitsService {
   }
 
   /** What a scan of `code` resolves to (Scan screen). */
+  /**
+   * Suggestions while typing on the scan page: units whose serial holds the
+   * typed text anywhere (case and spaces ignored), serials starting with it
+   * first, plus products whose model barcode or product code holds it.
+   */
+  async suggest(raw: string) {
+    const key = String(raw ?? '')
+      .replace(/\s+/g, '')
+      .toUpperCase()
+      .slice(0, SERIAL_MAX_LENGTH);
+    if (key.length < 2) return { query: key, units: [], products: [] };
+    const [units, products] = await Promise.all([
+      this.prisma.productUnit.findMany({
+        where: { serialKey: { contains: key } },
+        select: {
+          id: true,
+          serialNumber: true,
+          serialKey: true,
+          status: true,
+          condition: true,
+          product: { select: { id: true, name: true, productCode: true } },
+          order: {
+            select: {
+              orderNumber: true,
+              dealer: { select: { businessName: true } },
+            },
+          },
+        },
+        orderBy: { serialKey: 'asc' },
+        take: 40,
+      }),
+      this.prisma.product.findMany({
+        where: {
+          OR: [
+            { barcode: { contains: key, mode: 'insensitive' } },
+            { productCode: { contains: key, mode: 'insensitive' } },
+          ],
+        },
+        select: {
+          id: true,
+          name: true,
+          productCode: true,
+          barcode: true,
+          currentStock: true,
+          trackSerials: true,
+        },
+        orderBy: { name: 'asc' },
+        take: 4,
+      }),
+    ]);
+    const rank = (serialKey: string) =>
+      serialKey === key ? 0 : serialKey.startsWith(key) ? 1 : 2;
+    const sorted = units
+      .sort(
+        (a, b) =>
+          rank(a.serialKey) - rank(b.serialKey) ||
+          a.serialKey.length - b.serialKey.length ||
+          a.serialKey.localeCompare(b.serialKey),
+      )
+      .slice(0, 8)
+      .map((unit) => ({
+        id: unit.id,
+        serialNumber: unit.serialNumber,
+        status: unit.status,
+        condition: unit.condition,
+        product: unit.product,
+        order: unit.order,
+      }));
+    return { query: key, units: sorted, products };
+  }
+
   async scan(code: string) {
     const format = checkSerialFormat(code);
     if (!format.ok) return { kind: 'NONE' as const, code };
@@ -1633,7 +1730,11 @@ export class ProductUnitsService {
           status: u.status,
           condition: u.condition,
           warrantyExpiresAt: u.warrantyExpiresAt,
-          replacesSerial: u.replacesUnit?.serialNumber ?? null,
+          // Only a warranty swap; a supplier replacement is not one for the customer.
+          replacesSerial:
+            u.source === ProductUnitSource.REPLACEMENT
+              ? null
+              : (u.replacesUnit?.serialNumber ?? null),
         })),
       };
     });
@@ -1700,6 +1801,7 @@ export class ProductUnitsService {
         status: true,
         warrantyExpiresAt: true,
         productId: true,
+        source: true,
         product: { select: { name: true, brand: true, model: true } },
         replacesUnit: { select: { serialNumber: true } },
       },
@@ -1734,11 +1836,155 @@ export class ProductUnitsService {
         serialNumber: unit.serialNumber,
         status: unit.status,
         warrantyExpiresAt: unit.warrantyExpiresAt,
-        replacesSerial: unit.replacesUnit?.serialNumber ?? null,
+        replacesSerial:
+          unit.source === ProductUnitSource.REPLACEMENT
+            ? null
+            : (unit.replacesUnit?.serialNumber ?? null),
       });
       groups.set(unit.productId, group);
     }
     return [...groups.values()];
+  }
+
+  /**
+   * Warranty replacements: each WARRANTY_SWAP_OUT event is one defective unit
+   * taken back from the customer, and the unit that replaced it. Read only.
+   */
+  private async warrantyReplacementRows(
+    where: Prisma.ProductUnitEventWhereInput,
+    page?: { skip: number; take: number },
+  ) {
+    const events = await this.prisma.productUnitEvent.findMany({
+      where: { ...where, type: ProductUnitEventType.WARRANTY_SWAP_OUT },
+      select: {
+        id: true,
+        documentId: true,
+        reason: true,
+        faultNote: true,
+        eventDate: true,
+        details: true,
+        unit: {
+          select: {
+            id: true,
+            serialNumber: true,
+            status: true,
+            condition: true,
+            product: { select: { id: true, name: true, productCode: true } },
+            replacedBy: {
+              select: {
+                id: true,
+                serialNumber: true,
+                status: true,
+                source: true,
+                warrantyExpiresAt: true,
+              },
+            },
+          },
+        },
+      },
+      orderBy: [{ eventDate: 'desc' }, { id: 'desc' }],
+      ...page,
+    });
+    const orderIds = [
+      ...new Set(
+        events.map((e) => e.documentId).filter((id): id is string => !!id),
+      ),
+    ];
+    const orders = orderIds.length
+      ? await this.prisma.order.findMany({
+          where: { id: { in: orderIds } },
+          select: {
+            id: true,
+            orderNumber: true,
+            dealer: { select: { id: true, businessName: true } },
+            invoice: { select: { id: true, invoiceNumber: true } },
+          },
+        })
+      : [];
+    const orderById = new Map(orders.map((o) => [o.id, o]));
+    return events.map((event) => {
+      // The swap sets replacesUnitId on the new unit; a supplier replacement is a different link.
+      const linked =
+        event.unit.replacedBy &&
+        event.unit.replacedBy.source !== ProductUnitSource.REPLACEMENT
+          ? event.unit.replacedBy
+          : null;
+      const fromDetails =
+        event.details?.match(/^Replaced by (.+)$/)?.[1] ?? null;
+      return {
+        id: event.id,
+        date: event.eventDate,
+        reason: event.reason,
+        faultNote: event.faultNote,
+        product: event.unit.product,
+        defective: {
+          id: event.unit.id,
+          serialNumber: event.unit.serialNumber,
+          status: event.unit.status,
+          condition: event.unit.condition,
+        },
+        replacement: linked
+          ? {
+              id: linked.id,
+              serialNumber: linked.serialNumber,
+              status: linked.status,
+              warrantyExpiresAt: linked.warrantyExpiresAt,
+            }
+          : fromDetails
+            ? {
+                id: null,
+                serialNumber: fromDetails,
+                status: null,
+                warrantyExpiresAt: null,
+              }
+            : null,
+        order: event.documentId
+          ? (orderById.get(event.documentId) ?? null)
+          : null,
+      };
+    });
+  }
+
+  /** Order and invoice screens: every warranty replacement given on this order. */
+  async warrantyReplacementsForOrder(orderId: string) {
+    return this.warrantyReplacementRows({ documentId: orderId });
+  }
+
+  /** Returns screen: all warranty replacements, newest first. */
+  async listWarrantyReplacements(query: {
+    page?: number;
+    limit?: number;
+    search?: string;
+  }) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 20;
+    const search = query.search?.trim();
+    const key = search ? search.toUpperCase().replace(/\s+/g, '') : '';
+    const where: Prisma.ProductUnitEventWhereInput = search
+      ? {
+          OR: [
+            { unit: { serialKey: { contains: key } } },
+            { unit: { replacedBy: { serialKey: { contains: key } } } },
+            {
+              unit: {
+                product: { name: { contains: search, mode: 'insensitive' } },
+              },
+            },
+            { partyName: { contains: search, mode: 'insensitive' } },
+            { documentRef: { contains: search, mode: 'insensitive' } },
+          ],
+        }
+      : {};
+    const [data, total] = await Promise.all([
+      this.warrantyReplacementRows(where, {
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.productUnitEvent.count({
+        where: { ...where, type: ProductUnitEventType.WARRANTY_SWAP_OUT },
+      }),
+    ]);
+    return paginate(data, total, page, limit);
   }
 
   /** Order screen badge: assigned vs still-with-buyer quantity per tracked line. */

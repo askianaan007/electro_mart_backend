@@ -322,11 +322,25 @@ export class SalesReturnsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
-    const where: Prisma.SalesReturnWhereInput = query.search
-      ? { returnNumber: { contains: query.search, mode: 'insensitive' } }
+    const search = query.search?.trim();
+    const where: Prisma.SalesReturnWhereInput = search
+      ? {
+          OR: [
+            { returnNumber: { contains: search, mode: 'insensitive' } },
+            {
+              order: { orderNumber: { contains: search, mode: 'insensitive' } },
+            },
+            {
+              dealer: {
+                businessName: { contains: search, mode: 'insensitive' },
+              },
+            },
+            { reason: { contains: search, mode: 'insensitive' } },
+          ],
+        }
       : {};
 
-    const [data, total] = await this.prisma.$transaction([
+    const [data, total, sums] = await this.prisma.$transaction([
       this.prisma.salesReturn.findMany({
         where,
         include: this.include,
@@ -335,9 +349,23 @@ export class SalesReturnsService {
         take: limit,
       }),
       this.prisma.salesReturn.count({ where }),
+      this.prisma.salesReturn.aggregate({ where, _sum: { totalAmount: true } }),
     ]);
+    const serials = await this.serials.serialsForSalesReturns(
+      this.prisma,
+      data.map((r) => r.id),
+    );
 
-    return paginate(data, total, page, limit);
+    return {
+      ...paginate(
+        data.map((r) => ({ ...r, serials: serials.get(r.id) ?? [] })),
+        total,
+        page,
+        limit,
+      ),
+      // Over every return matching the search, not just this page.
+      summary: { totalAmount: sums._sum.totalAmount ?? new Prisma.Decimal(0) },
+    };
   }
 
   async findAllForOrder(orderId: string) {
