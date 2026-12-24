@@ -9,6 +9,10 @@ import { ActivityLogService } from '../activity-log/activity-log.service';
 import { CreateSupplierDto } from './dto/create-supplier.dto';
 import { UpdateSupplierDto } from './dto/update-supplier.dto';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
+import {
+  computeGrossSupplierPosition,
+  supplierBalancesFor,
+} from '../common/utils/supplier-balance';
 import { paginate } from '../common/utils/paginate';
 import { isForeignKeyViolation } from '../common/utils/prisma-errors';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
@@ -39,8 +43,16 @@ export class SuppliersService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
-    const where: Prisma.SupplierWhereInput = query.search
-      ? { name: { contains: query.search, mode: 'insensitive' } }
+    const search = query.search?.trim();
+    const where: Prisma.SupplierWhereInput = search
+      ? {
+          OR: [
+            { name: { contains: search, mode: 'insensitive' } },
+            { contact: { contains: search, mode: 'insensitive' } },
+            { phone: { contains: search, mode: 'insensitive' } },
+            { email: { contains: search, mode: 'insensitive' } },
+          ],
+        }
       : {};
 
     const [data, total] = await this.prisma.$transaction([
@@ -53,7 +65,28 @@ export class SuppliersService {
       this.prisma.supplier.count({ where }),
     ]);
 
-    return paginate(data, total, page, limit);
+    const [balances, position] = await Promise.all([
+      supplierBalancesFor(
+        this.prisma,
+        data.map((s) => s.id),
+      ),
+      computeGrossSupplierPosition(this.prisma),
+    ]);
+    const rows = data.map((supplier) => {
+      const extra = balances.get(supplier.id);
+      return {
+        ...supplier,
+        balance: extra?.balance ?? new Prisma.Decimal(0),
+        purchaseCount: extra?.purchaseCount ?? 0,
+        lastPurchaseAt: extra?.lastPurchaseAt ?? null,
+      };
+    });
+    // Company wide, not just this page: what you owe suppliers and what they owe you.
+    const summary = {
+      owedToSuppliers: position?.payables ?? new Prisma.Decimal(0),
+      owedBySuppliers: position?.receivables ?? new Prisma.Decimal(0),
+    };
+    return { ...paginate(rows, total, page, limit), summary };
   }
 
   async findOne(id: string) {

@@ -154,14 +154,63 @@ export class PurchasesService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
-    const where: Prisma.PurchaseWhereInput = {
+    const search = query.search?.trim();
+    // Everything but the state, so the tiles keep their counts while one is picked.
+    const scope: Prisma.PurchaseWhereInput = {
       ...(query.supplierId && { supplierId: query.supplierId }),
-      ...(query.search && {
-        invoiceNumber: { contains: query.search, mode: 'insensitive' },
+      ...(search && {
+        OR: [
+          { invoiceNumber: { contains: search, mode: 'insensitive' } },
+          { supplier: { name: { contains: search, mode: 'insensitive' } } },
+        ],
       }),
       ...((query.dateFrom || query.dateTo) && {
         purchaseDate: businessDateRange(query.dateFrom, query.dateTo),
       }),
+    };
+    const active: Prisma.PurchaseWhereInput = { cancelledAt: null };
+    const withReturns: Prisma.PurchaseWhereInput = {
+      cancelledAt: null,
+      purchaseReturns: { some: {} },
+    };
+    const cancelled: Prisma.PurchaseWhereInput = { cancelledAt: { not: null } };
+    const state =
+      query.state === 'ACTIVE'
+        ? active
+        : query.state === 'RETURNS'
+          ? withReturns
+          : query.state === 'CANCELLED'
+            ? cancelled
+            : {};
+    const where: Prisma.PurchaseWhereInput = { AND: [scope, state] };
+
+    const [activeAgg, returnsCount, returnedAgg, cancelledCount] =
+      await Promise.all([
+        this.prisma.purchase.aggregate({
+          where: { AND: [scope, active] },
+          _sum: { totalValue: true },
+          _count: { _all: true },
+        }),
+        this.prisma.purchase.count({ where: { AND: [scope, withReturns] } }),
+        this.prisma.purchaseReturn.aggregate({
+          where: {
+            isCancellation: false,
+            purchase: { AND: [scope, active] },
+          },
+          _sum: { totalAmount: true },
+        }),
+        this.prisma.purchase.count({ where: { AND: [scope, cancelled] } }),
+      ]);
+    const summary = {
+      active: {
+        count: activeAgg._count._all,
+        value: activeAgg._sum.totalValue ?? new Prisma.Decimal(0),
+      },
+      withReturns: {
+        count: returnsCount,
+        value: returnedAgg._sum.totalAmount ?? new Prisma.Decimal(0),
+      },
+      cancelled: { count: cancelledCount },
     };
 
     const [data, total] = await this.prisma.$transaction([
@@ -179,7 +228,7 @@ export class PurchasesService {
       this.prisma.purchase.count({ where }),
     ]);
 
-    return paginate(data, total, page, limit);
+    return { ...paginate(data, total, page, limit), summary };
   }
 
   async findOne(id: string) {
