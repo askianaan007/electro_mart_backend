@@ -1,6 +1,12 @@
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { PaymentMode, ChequeStatus } from '@prisma/client';
-import { IsDateString, IsEnum, IsIn, IsOptional } from 'class-validator';
+import {
+  IsDateString,
+  IsEnum,
+  IsIn,
+  IsOptional,
+  Matches,
+} from 'class-validator';
 import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
 
 export class QuerySettlementsDto extends PaginationQueryDto {
@@ -45,4 +51,13 @@ export class QuerySettlementsDto extends PaginationQueryDto {
   @IsOptional()
   @IsIn(['asc', 'desc'])
   sortOrder?: 'asc' | 'desc';
+
+  @ApiPropertyOptional({
+    description: 'A payment category id, or NONE for payments with no category',
+  })
+  @IsOptional()
+  @Matches(
+    /^(NONE|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i,
+  )
+  categoryId?: string;
 }
