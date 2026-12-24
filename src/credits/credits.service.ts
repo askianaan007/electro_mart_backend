@@ -94,6 +94,7 @@ export class CreditsService {
       paymentTotals,
       replacementTotals,
       refundTotals,
+      pendingChequeTotals,
     ] = await Promise.all([
       this.prisma.purchase.groupBy({
         by: ['supplierId'],
@@ -131,8 +132,25 @@ export class CreditsService {
         },
         _sum: { amount: true },
       }),
+      // Already counted as paid; listed so you can see what may still bounce.
+      this.prisma.supplierPayment.groupBy({
+        by: ['supplierId'],
+        where: {
+          supplierId: { in: supplierIds },
+          mode: 'CHEQUE',
+          chequeStatus: 'PENDING',
+        },
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
     ]);
 
+    const pendingMap = new Map(
+      pendingChequeTotals.map((r) => [
+        r.supplierId,
+        { amount: r._sum.amount ?? ZERO, count: r._count._all },
+      ]),
+    );
     const replacementMap = new Map(
       replacementTotals.map((r) => [r.supplierId, r._sum.totalAmount ?? ZERO]),
     );
@@ -180,11 +198,33 @@ export class CreditsService {
         totalSettled,
         totalRefundsReceived,
         creditBalance,
+        pendingCheques: pendingMap.get(supplier.id)?.amount ?? ZERO,
+        pendingChequeCount: pendingMap.get(supplier.id)?.count ?? 0,
       };
     });
 
-    if (query.onlyOutstanding === 'true') {
+    // Counted before the state filter, so the tiles keep their numbers while filtering.
+    const counts = { all: entries.length, owe: 0, owed: 0, even: 0 };
+    let owedToSuppliers = ZERO;
+    let owedBySuppliers = ZERO;
+    let pendingCheques = ZERO;
+    for (const e of entries) {
+      pendingCheques = pendingCheques.add(e.pendingCheques);
+      if (e.creditBalance.greaterThan(ZERO)) {
+        counts.owe++;
+        owedToSuppliers = owedToSuppliers.add(e.creditBalance);
+      } else if (e.creditBalance.lessThan(ZERO)) {
+        counts.owed++;
+        owedBySuppliers = owedBySuppliers.sub(e.creditBalance);
+      } else counts.even++;
+    }
+
+    if (query.onlyOutstanding === 'true' || query.state === 'OWE') {
       entries = entries.filter((e) => e.creditBalance.greaterThan(ZERO));
+    } else if (query.state === 'OWED') {
+      entries = entries.filter((e) => e.creditBalance.lessThan(ZERO));
+    } else if (query.state === 'EVEN') {
+      entries = entries.filter((e) => e.creditBalance.isZero());
     }
 
     const totals = entries.reduce(
@@ -220,7 +260,12 @@ export class CreditsService {
       limit,
     );
 
-    return { entries: data, meta, totals };
+    return {
+      entries: data,
+      meta,
+      totals,
+      summary: { counts, owedToSuppliers, owedBySuppliers, pendingCheques },
+    };
   }
 
   async getSupplierDetail(supplierId: string) {

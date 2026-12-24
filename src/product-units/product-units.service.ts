@@ -335,6 +335,15 @@ export class ProductUnitsService {
           };
         case 'PURCHASE_RETURN':
         case 'WRITE_OFF':
+          if (!own && dto.context === 'PURCHASE_RETURN')
+            return {
+              ...base,
+              code: 'NEW_WILL_REGISTER',
+              ok: true,
+              message: other
+                ? `New, will be registered and sent back (also used by "${other.product.name}")`
+                : 'New, will be registered and sent back',
+            };
           if (!own)
             return {
               ...base,

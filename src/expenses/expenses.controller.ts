@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -15,6 +16,7 @@ import { ExpensesService } from './expenses.service';
 import { CreateExpenseDto } from './dto/create-expense.dto';
 import { UpdateExpenseDto } from './dto/update-expense.dto';
 import { QueryExpensesDto } from './dto/query-expenses.dto';
+import { CreateExpenseCategoryDto } from './dto/create-expense-category.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -38,6 +40,32 @@ export class ExpensesController {
   @ApiOperation({ summary: 'List business expenses' })
   findAll(@Query() query: QueryExpensesDto) {
     return this.expensesService.findAll(query);
+  }
+
+  // Before :id so "categories" is not read as an id.
+  @Get('categories')
+  @ApiOperation({
+    summary: 'Saved expense types with how many expenses match each',
+  })
+  categories() {
+    return this.expensesService.categories();
+  }
+
+  @Post('categories')
+  @ApiOperation({ summary: 'Save an expense type as a quick pick and filter' })
+  createCategory(
+    @Body() dto: CreateExpenseCategoryDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.expensesService.createCategory(dto.name, adminId);
+  }
+
+  @Delete('categories/:id')
+  @ApiOperation({
+    summary: 'Remove a saved expense type; expenses stay as they are',
+  })
+  deleteCategory(@Param('id', ParseUUIDPipe) id: string) {
+    return this.expensesService.deleteCategory(id);
   }
 
   @Get(':id')

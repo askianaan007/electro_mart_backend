@@ -12,6 +12,7 @@ import { CreateInvestmentDto } from './dto/create-investment.dto';
 import { UpdateInvestmentDto } from './dto/update-investment.dto';
 import { QueryInvestmentDto } from './dto/query-investment.dto';
 import { paginate } from '../common/utils/paginate';
+import { EFFECTIVE_INVESTMENT_FILTER } from '../common/utils/investment-filters';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 import {
   assertNotFutureBusinessDate,
@@ -189,30 +190,95 @@ export class InvestmentsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
-    const where: Prisma.InvestmentWhereInput = {
+    // Scope: everything but the type and cheque filters, so the totals stay put while those change.
+    const term = query.search?.trim();
+    const scope: Prisma.InvestmentWhereInput = {
       investorId: query.investorId,
-      ...(query.type === 'DEPOSIT' && { amount: { gt: 0 } }),
-      ...(query.type === 'WITHDRAWAL' && { amount: { lt: 0 } }),
-      ...(query.search && {
-        reason: { contains: query.search, mode: 'insensitive' },
+      ...(query.mode && { mode: query.mode }),
+      ...(term && {
+        OR: [
+          { reason: { contains: term, mode: 'insensitive' } },
+          { remarks: { contains: term, mode: 'insensitive' } },
+          { chequeNumber: { contains: term, mode: 'insensitive' } },
+          { investor: { name: { contains: term, mode: 'insensitive' } } },
+        ],
       }),
       ...((query.dateFrom || query.dateTo) && {
         investmentDate: businessDateRange(query.dateFrom, query.dateTo),
       }),
     };
+    const where: Prisma.InvestmentWhereInput = {
+      AND: [
+        scope,
+        ...(query.type === 'DEPOSIT' ? [{ amount: { gt: 0 } }] : []),
+        ...(query.type === 'WITHDRAWAL' ? [{ amount: { lt: 0 } }] : []),
+        ...(query.chequeState
+          ? [{ mode: PaymentMode.CHEQUE, chequeStatus: query.chequeState }]
+          : []),
+      ],
+    };
 
-    const [data, total] = await this.prisma.$transaction([
-      this.prisma.investment.findMany({
-        where,
-        include: { investor: true },
-        orderBy: [{ investmentDate: 'desc' }, { createdAt: 'desc' }],
-        skip: (page - 1) * limit,
-        take: limit,
-      }),
-      this.prisma.investment.count({ where }),
-    ]);
+    const [data, total, deposited, withdrawn, pending, bounced] =
+      await this.prisma.$transaction([
+        this.prisma.investment.findMany({
+          where,
+          include: { investor: true },
+          orderBy: [{ investmentDate: 'desc' }, { createdAt: 'desc' }],
+          skip: (page - 1) * limit,
+          take: limit,
+        }),
+        this.prisma.investment.count({ where }),
+        this.prisma.investment.aggregate({
+          where: {
+            AND: [scope, EFFECTIVE_INVESTMENT_FILTER, { amount: { gt: 0 } }],
+          },
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+        this.prisma.investment.aggregate({
+          where: {
+            AND: [scope, EFFECTIVE_INVESTMENT_FILTER, { amount: { lt: 0 } }],
+          },
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+        this.prisma.investment.aggregate({
+          where: {
+            AND: [
+              scope,
+              { mode: PaymentMode.CHEQUE, chequeStatus: ChequeStatus.PENDING },
+            ],
+          },
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+        this.prisma.investment.count({
+          where: {
+            AND: [
+              scope,
+              { mode: PaymentMode.CHEQUE, chequeStatus: ChequeStatus.RETURNED },
+            ],
+          },
+        }),
+      ]);
 
-    return paginate(data, total, page, limit);
+    const zero = new Prisma.Decimal(0);
+    const inSum = deposited._sum.amount ?? zero;
+    const outSum = withdrawn._sum.amount ?? zero;
+    return {
+      ...paginate(data, total, page, limit),
+      // Counted amounts only: pending and bounced cheques are left out, like Liquid Cash and equity.
+      summary: {
+        deposited: { count: deposited._count._all, amount: inSum },
+        withdrawn: { count: withdrawn._count._all, amount: outSum.neg() },
+        net: inSum.add(outSum),
+        pendingCheques: {
+          count: pending._count._all,
+          amount: pending._sum.amount ?? zero,
+        },
+        bouncedCheques: bounced,
+      },
+    };
   }
 
   async findOne(id: string) {

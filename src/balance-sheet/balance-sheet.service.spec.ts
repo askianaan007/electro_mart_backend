@@ -244,13 +244,13 @@ describe('BalanceSheetService', () => {
       await expect(service.getSummary()).resolves.toBeDefined();
     });
 
-    it('only reads Dealer, Investment, CommissionLedgerEntry via aggregate, plus two raw SELECTs — nothing else', async () => {
+    it('only reads Dealer, Investment, CommissionLedgerEntry via aggregate, plus four raw SELECTs — nothing else', async () => {
       wireCleanFixture();
       await service.getSummary();
       expect(mocks.dealerAggregate).toHaveBeenCalledTimes(1);
       expect(mocks.investmentAggregate).toHaveBeenCalledTimes(2);
       expect(mocks.commissionLedgerEntryAggregate).toHaveBeenCalledTimes(1);
-      expect(mocks.queryRaw).toHaveBeenCalledTimes(2);
+      expect(mocks.queryRaw).toHaveBeenCalledTimes(4);
     });
   });
 
@@ -434,29 +434,67 @@ describe('BalanceSheetService', () => {
       });
     }
 
-    it('classifies a fixture with exactly one known-explained gap as BALANCED_WITH_KNOWN_TIMING_DIFFERENCE', async () => {
+    it('carries stock on open orders as an asset at cost, so in-flight orders balance', async () => {
       wireTimingFixture();
       const result = await service.getSummary();
-      expect(result.summary.rawDifference).toBe('-18500.00');
-      expect(result.reconciliation.knownOrderTimingDifference).toBe(
-        '-18500.00',
-      );
+      expect(result.assets.current.stockOnOpenOrders).toBe('18500.00');
+      expect(result.assets.totalAssets).toBe('198500.00');
+      expect(result.summary.rawDifference).toBe('0.00');
       expect(result.reconciliation.inFlightOrderCount).toBe(1);
-      expect(result.reconciliation.unexplainedDifference).toBe('0.00');
-      expect(result.reconciliation.status).toBe(
-        'BALANCED_WITH_KNOWN_TIMING_DIFFERENCE',
-      );
+      expect(result.reconciliation.status).toBe('BALANCED');
     });
 
     it('reports UNBALANCED with a nonzero unexplainedDifference when an extra, unrelated discrepancy exists', async () => {
       // Inject an unrelated extra 5,500 of AR with no matching explanation.
       wireTimingFixture(5_500);
       const result = await service.getSummary();
-      expect(result.summary.rawDifference).toBe('-13000.00');
-      expect(result.reconciliation.knownDifference).toBe('-18500.00');
-      // unexplainedDifference = rawDifference - knownDifference = -13,000 - (-18,500) = +5,500.
+      expect(result.summary.rawDifference).toBe('5500.00');
+      expect(result.reconciliation.knownDifference).toBe('0.00');
       expect(result.reconciliation.unexplainedDifference).toBe('5500.00');
       expect(result.reconciliation.status).toBe('UNBALANCED');
+    });
+
+    it('explains a cost price gap line by line: bought below the current cost price', async () => {
+      // 8 units bought at 65,000, cost price now 66,000; 1 returned at 65,000.
+      // Gap = 8 × 1,000 − 1 × 1,000 = 7,000 more on the asset side.
+      wireTimingFixture(7_000);
+      mocks.queryRaw
+        .mockResolvedValueOnce([
+          { purchases: D(8_000), returns: D(1_000), replacements: null },
+        ])
+        .mockResolvedValueOnce([
+          {
+            source: 'PURCHASE',
+            documentId: 'p1',
+            reference: 'INV-1',
+            date: new Date('2026-04-29'),
+            productId: 'x',
+            productName: 'TV',
+            quantity: 8,
+            unitCost: D(65_000),
+            costPrice: D(66_000),
+          },
+          {
+            source: 'RETURN',
+            documentId: 'p1',
+            reference: 'PR-1',
+            date: new Date('2026-05-02'),
+            productId: 'x',
+            productName: 'TV',
+            quantity: 1,
+            unitCost: D(65_000),
+            costPrice: D(66_000),
+          },
+        ]);
+      const result = await service.getSummary();
+      expect(result.reconciliation.knownCostPriceDifference).toBe('7000.00');
+      expect(result.reconciliation.unexplainedDifference).toBe('0.00');
+      expect(result.reconciliation.status).toBe(
+        'BALANCED_WITH_KNOWN_TIMING_DIFFERENCE',
+      );
+      expect(
+        result.reconciliation.costPriceGaps.map((g) => g.difference),
+      ).toEqual(['8000.00', '-1000.00']);
     });
   });
 

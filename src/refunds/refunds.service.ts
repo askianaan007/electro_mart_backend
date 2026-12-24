@@ -3,7 +3,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { ChequeStatus, PaymentMode, Prisma, Refund } from '@prisma/client';
+import {
+  ChequeStatus,
+  PaymentMode,
+  Prisma,
+  Refund,
+  RefundParty,
+} from '@prisma/client';
+import { businessDateRange } from '../common/utils/business-date';
 import { PrismaService } from '../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { paginate } from '../common/utils/paginate';
@@ -417,18 +424,85 @@ export class RefundsService {
   async findAll(query: QueryRefundsDto) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
-    const where: Prisma.RefundWhereInput = {
-      party: query.party,
+    const search = query.search?.trim();
+    // Everything except the party, so the totals show both sides at once.
+    const scope: Prisma.RefundWhereInput = {
       dealerId: query.dealerId,
       supplierId: query.supplierId,
       purchaseId: query.purchaseId,
-      ...(query.search && {
+      mode: query.mode,
+      ...((query.dateFrom || query.dateTo) && {
+        refundDate: businessDateRange(query.dateFrom, query.dateTo),
+      }),
+      ...(search && {
         OR: [
-          { refundNumber: { contains: query.search, mode: 'insensitive' } },
-          { reason: { contains: query.search, mode: 'insensitive' } },
-          { reference: { contains: query.search, mode: 'insensitive' } },
+          { refundNumber: { contains: search, mode: 'insensitive' } },
+          { reason: { contains: search, mode: 'insensitive' } },
+          { reference: { contains: search, mode: 'insensitive' } },
+          { chequeNumber: { contains: search, mode: 'insensitive' } },
+          {
+            dealer: { businessName: { contains: search, mode: 'insensitive' } },
+          },
+          { supplier: { name: { contains: search, mode: 'insensitive' } } },
         ],
       }),
+    };
+    const state: Prisma.RefundWhereInput =
+      query.state === 'CANCELLED'
+        ? { cancelledAt: { not: null } }
+        : query.state === 'ACTIVE'
+          ? { cancelledAt: null }
+          : query.state === 'CHEQUE_PENDING'
+            ? {
+                cancelledAt: null,
+                mode: PaymentMode.CHEQUE,
+                chequeStatus: ChequeStatus.PENDING,
+              }
+            : {};
+    const where: Prisma.RefundWhereInput = {
+      AND: [scope, state],
+      party: query.party,
+    };
+    const [byParty, pendingCheques, cancelled] = await Promise.all([
+      this.prisma.refund.groupBy({
+        by: ['party'],
+        where: { ...scope, cancelledAt: null },
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.refund.aggregate({
+        where: {
+          AND: [
+            scope,
+            {
+              cancelledAt: null,
+              mode: PaymentMode.CHEQUE,
+              chequeStatus: ChequeStatus.PENDING,
+            },
+          ],
+        },
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.refund.count({
+        where: { AND: [scope, { cancelledAt: { not: null } }] },
+      }),
+    ]);
+    const side = (party: RefundParty) => {
+      const row = byParty.find((r) => r.party === party);
+      return {
+        count: row?._count._all ?? 0,
+        amount: row?._sum.amount ?? new Prisma.Decimal(0),
+      };
+    };
+    const summary = {
+      paidOut: side(RefundParty.DEALER),
+      received: side(RefundParty.SUPPLIER),
+      chequesPending: {
+        count: pendingCheques._count._all,
+        amount: pendingCheques._sum.amount ?? new Prisma.Decimal(0),
+      },
+      cancelled: { count: cancelled },
     };
     const [data, total] = await this.prisma.$transaction([
       this.prisma.refund.findMany({
@@ -444,7 +518,7 @@ export class RefundsService {
       }),
       this.prisma.refund.count({ where }),
     ]);
-    return paginate(data, total, page, limit);
+    return { ...paginate(data, total, page, limit), summary };
   }
 
   /** What a party can currently be refunded — for the refund form. */

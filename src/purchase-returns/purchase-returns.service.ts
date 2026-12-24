@@ -414,10 +414,28 @@ export class PurchaseReturnsService {
       ...(query.supplierId && { supplierId: query.supplierId }),
       ...(query.linked === 'true' && { purchaseId: { not: null } }),
       ...(query.linked === 'false' && { purchaseId: null }),
-      ...(query.search && {
+      ...(query.search?.trim() && {
         OR: [
-          { returnNumber: { contains: query.search, mode: 'insensitive' } },
-          { reason: { contains: query.search, mode: 'insensitive' } },
+          {
+            returnNumber: {
+              contains: query.search.trim(),
+              mode: 'insensitive',
+            },
+          },
+          { reason: { contains: query.search.trim(), mode: 'insensitive' } },
+          {
+            supplier: {
+              name: { contains: query.search.trim(), mode: 'insensitive' },
+            },
+          },
+          {
+            purchase: {
+              invoiceNumber: {
+                contains: query.search.trim(),
+                mode: 'insensitive',
+              },
+            },
+          },
         ],
       }),
       ...((query.dateFrom || query.dateTo) && {
@@ -435,8 +453,17 @@ export class PurchaseReturnsService {
       }),
       this.prisma.purchaseReturn.count({ where }),
     ]);
+    const totals = await this.prisma.purchaseReturn.aggregate({
+      where,
+      _sum: { totalAmount: true },
+    });
 
-    return paginate(data, total, page, limit);
+    return {
+      ...paginate(data, total, page, limit),
+      summary: {
+        totalAmount: totals._sum.totalAmount ?? new Prisma.Decimal(0),
+      },
+    };
   }
 
   async findAllForPurchase(purchaseId: string) {

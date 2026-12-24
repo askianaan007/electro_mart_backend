@@ -10,6 +10,7 @@ import { CreateInvestorDto } from './dto/create-investor.dto';
 import { UpdateInvestorDto } from './dto/update-investor.dto';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
 import { paginate } from '../common/utils/paginate';
+import { EFFECTIVE_INVESTMENT_FILTER } from '../common/utils/investment-filters';
 import { isForeignKeyViolation } from '../common/utils/prisma-errors';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 
@@ -84,7 +85,66 @@ export class InvestorsService {
       this.prisma.investor.count({ where }),
     ]);
 
-    return paginate(data, total, page, limit);
+    // Per investor: counted capital in and out, cheques still to clear, last entry.
+    const ids = data.map((i) => i.id);
+    const [ins, outs, pending, last] = await Promise.all([
+      this.prisma.investment.groupBy({
+        by: ['investorId'],
+        where: {
+          investorId: { in: ids },
+          amount: { gt: 0 },
+          ...EFFECTIVE_INVESTMENT_FILTER,
+        },
+        _sum: { amount: true },
+      }),
+      this.prisma.investment.groupBy({
+        by: ['investorId'],
+        where: {
+          investorId: { in: ids },
+          amount: { lt: 0 },
+          ...EFFECTIVE_INVESTMENT_FILTER,
+        },
+        _sum: { amount: true },
+      }),
+      this.prisma.investment.groupBy({
+        by: ['investorId'],
+        where: {
+          investorId: { in: ids },
+          mode: 'CHEQUE',
+          chequeStatus: 'PENDING',
+        },
+        _sum: { amount: true },
+        _count: { _all: true },
+      }),
+      this.prisma.investment.groupBy({
+        by: ['investorId'],
+        where: { investorId: { in: ids } },
+        _max: { investmentDate: true },
+        _count: { _all: true },
+      }),
+    ]);
+    const zero = new Prisma.Decimal(0);
+    const rows = data.map((investor) => {
+      const put =
+        ins.find((r) => r.investorId === investor.id)?._sum.amount ?? zero;
+      const took = (
+        outs.find((r) => r.investorId === investor.id)?._sum.amount ?? zero
+      ).neg();
+      const wait = pending.find((r) => r.investorId === investor.id);
+      const seen = last.find((r) => r.investorId === investor.id);
+      return {
+        ...investor,
+        contributed: put,
+        withdrawn: took,
+        netCapital: put.sub(took),
+        pendingCheques: wait?._sum.amount ?? zero,
+        pendingChequeCount: wait?._count._all ?? 0,
+        entryCount: seen?._count._all ?? 0,
+        lastEntryAt: seen?._max.investmentDate ?? null,
+      };
+    });
+
+    return paginate(rows, total, page, limit);
   }
 
   async findOne(id: string) {

@@ -20,6 +20,8 @@ export interface EquityHistoryRow {
   investorId: string | null;
   investorName: string | null;
   amount: Prisma.Decimal;
+  /** Expenses only: the whole expense; `amount` is the picked investor's share of it. */
+  fullAmount: Prisma.Decimal | null;
   createdAt: Date;
 }
 
@@ -138,6 +140,22 @@ export class EquityService {
       );
     }
 
+    // One investor picked: expenses count as their share (profit share %),
+    // so the list adds up to their equity movements.
+    const investor = query.investorId
+      ? await this.prisma.investor.findUnique({
+          where: { id: query.investorId },
+          select: { id: true, name: true, profitSharePercentage: true },
+        })
+      : null;
+    const shareOf = investor
+      ? {
+          id: investor.id,
+          name: investor.name,
+          percentage: investor.profitSharePercentage.toString(),
+        }
+      : null;
+
     const whereClause =
       conditions.length > 0
         ? Prisma.sql`WHERE ${Prisma.join(conditions, ' AND ')}`
@@ -153,6 +171,7 @@ export class EquityService {
           inv.id AS "investorId",
           inv.name AS "investorName",
           i.amount AS amount,
+          NULL::numeric AS "fullAmount",
           i."createdAt" AS "createdAt"
         FROM "Investment" i
         JOIN "Investor" inv ON inv.id = i."investorId"
@@ -165,9 +184,14 @@ export class EquityService {
           'EXPENSE' AS type,
           e."expenseDate" AS date,
           e.description AS description,
-          NULL AS "investorId",
-          NULL AS "investorName",
-          (e.amount * -1) AS amount,
+          ${shareOf ? Prisma.sql`${shareOf.id}` : Prisma.sql`NULL`} AS "investorId",
+          ${shareOf ? Prisma.sql`${shareOf.name}` : Prisma.sql`NULL`} AS "investorName",
+          ${
+            shareOf
+              ? Prisma.sql`ROUND(e.amount * ${shareOf.percentage}::numeric / 100 * -1, 2)`
+              : Prisma.sql`(e.amount * -1)`
+          } AS amount,
+          e.amount AS "fullAmount",
           e."createdAt" AS "createdAt"
         FROM "Expense" e
       )
@@ -181,14 +205,51 @@ export class EquityService {
         ORDER BY date DESC, "createdAt" DESC
         LIMIT ${limit} OFFSET ${offset}
       `,
-      this.prisma.$queryRaw<{ count: bigint }[]>`
+      this.prisma.$queryRaw<
+        {
+          count: bigint;
+          moneyIn: Prisma.Decimal | null;
+          moneyOut: Prisma.Decimal | null;
+          expenses: Prisma.Decimal | null;
+          inCount: bigint;
+          outCount: bigint;
+          expenseCount: bigint;
+        }[]
+      >`
         ${combinedCte}
-        SELECT COUNT(*) AS count FROM combined
+        SELECT COUNT(*) AS count,
+               SUM(amount) FILTER (WHERE type = 'INVESTMENT') AS "moneyIn",
+               SUM(-amount) FILTER (WHERE type = 'WITHDRAWAL') AS "moneyOut",
+               SUM(-amount) FILTER (WHERE type = 'EXPENSE') AS expenses,
+               COUNT(*) FILTER (WHERE type = 'INVESTMENT') AS "inCount",
+               COUNT(*) FILTER (WHERE type = 'WITHDRAWAL') AS "outCount",
+               COUNT(*) FILTER (WHERE type = 'EXPENSE') AS "expenseCount"
+        FROM combined
         ${whereClause}
       `,
     ]);
 
-    const total = Number(countResult[0]?.count ?? 0);
-    return paginate(data, total, page, limit);
+    const agg = countResult[0];
+    const total = Number(agg?.count ?? 0);
+    const zero = new Prisma.Decimal(0);
+    return {
+      ...paginate(data, total, page, limit),
+      // Over every row the filters match, not just this page.
+      summary: {
+        moneyIn: {
+          count: Number(agg?.inCount ?? 0),
+          amount: agg?.moneyIn ?? zero,
+        },
+        moneyOut: {
+          count: Number(agg?.outCount ?? 0),
+          amount: agg?.moneyOut ?? zero,
+        },
+        expenses: {
+          count: Number(agg?.expenseCount ?? 0),
+          amount: agg?.expenses ?? zero,
+        },
+        investorShare: shareOf ? shareOf.percentage : null,
+      },
+    };
   }
 }

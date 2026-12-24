@@ -718,6 +718,18 @@ model Expense {
   @@index([expenseDate])
 }
 
+/// A named expense type the admin saved (Fuel, Transport, Salary...). Used as a
+/// quick pick and a filter; an expense matches when its description contains
+/// the name. Not linked to Expense rows, so deleting one never touches expenses.
+model ExpenseCategory {
+  id               String   @id @default(uuid())
+  name             String
+  /// lower(trim(name)), one chip per name.
+  key              String   @unique
+  createdByAdminId String?
+  createdAt        DateTime @default(now())
+}
+
 model SalesReturn {
   id           String   @id @default(uuid())
   returnNumber String   @unique

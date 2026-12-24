@@ -32,4 +32,17 @@ export class QueryInvestmentDto extends PaginationQueryDto {
   @IsOptional()
   @IsDateString()
   dateTo?: string;
+
+  @ApiPropertyOptional({ enum: ['CASH', 'CHEQUE', 'BANK_TRANSFER'] })
+  @IsOptional()
+  @IsIn(['CASH', 'CHEQUE', 'BANK_TRANSFER'])
+  mode?: 'CASH' | 'CHEQUE' | 'BANK_TRANSFER';
+
+  @ApiPropertyOptional({
+    enum: ['PENDING', 'RETURNED'],
+    description: 'PENDING: cheques still to clear. RETURNED: bounced cheques',
+  })
+  @IsOptional()
+  @IsIn(['PENDING', 'RETURNED'])
+  chequeState?: 'PENDING' | 'RETURNED';
 }
