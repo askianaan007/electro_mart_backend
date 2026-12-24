@@ -11,4 +11,13 @@ export class QueryCreditsDto extends PaginationQueryDto {
   @IsOptional()
   @IsIn(['true', 'false'])
   onlyOutstanding?: string;
+
+  @ApiPropertyOptional({
+    enum: ['OWE', 'OWED', 'EVEN'],
+    description:
+      'OWE: you owe the supplier (balance above zero). OWED: the supplier owes you. EVEN: nothing either way',
+  })
+  @IsOptional()
+  @IsIn(['OWE', 'OWED', 'EVEN'])
+  state?: 'OWE' | 'OWED' | 'EVEN';
 }

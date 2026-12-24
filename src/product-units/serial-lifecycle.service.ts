@@ -1221,12 +1221,26 @@ export class SerialLifecycleService {
             `${serials.length} serials picked but only ${item.quantity} unit(s) are being returned`,
           );
         }
-        const found = await tx.productUnit.findMany({
+        let found = await tx.productUnit.findMany({
           where: {
             productId: item.productId,
             serialKey: { in: serials.map((s) => s.serialKey) },
           },
         });
+        // A serial never recorded is a unit on the shelf that came in without
+        // one: register it here, then send it back with the rest. The caller's
+        // shelf guard still refuses more of these than unserialized units.
+        const knownKeys = new Set(found.map((u) => u.serialKey));
+        const fresh = serials.filter((s) => !knownKeys.has(s.serialKey));
+        if (fresh.length > 0) {
+          await this.registerReturnedUnseen(tx, params, item, fresh);
+          found = await tx.productUnit.findMany({
+            where: {
+              productId: item.productId,
+              serialKey: { in: serials.map((s) => s.serialKey) },
+            },
+          });
+        }
         const byKey = new Map(found.map((u) => [u.serialKey, u]));
         units = serials.map((serial) => {
           const unit = byKey.get(serial.serialKey);
@@ -1290,6 +1304,65 @@ export class SerialLifecycleService {
       total += units.length;
     }
     return total;
+  }
+
+  /** Registers serials first seen on a supplier return, as stock of that bill (or opening stock). */
+  private async registerReturnedUnseen(
+    tx: Tx,
+    params: {
+      purchaseReturn: {
+        returnNumber: string;
+        returnDate: Date;
+        purchaseId: string | null;
+      };
+      supplierName: string;
+      adminId: string;
+    },
+    item: { productId: string; unitCost: Prisma.Decimal },
+    serials: NormalizedSerial[],
+  ) {
+    const purchaseId = params.purchaseReturn.purchaseId;
+    const purchase = purchaseId
+      ? await tx.purchase.findUnique({
+          where: { id: purchaseId },
+          select: {
+            invoiceNumber: true,
+            purchaseDate: true,
+            items: {
+              where: { productId: item.productId },
+              select: { quantity: true },
+            },
+          },
+        })
+      : null;
+    if (purchase) {
+      const bought = purchase.items.reduce((sum, i) => sum + i.quantity, 0);
+      const already = await tx.productUnit.count({
+        where: { purchaseId, productId: item.productId },
+      });
+      if (already + serials.length > bought) {
+        throw new BadRequestException(
+          `Bill ${purchase.invoiceNumber} brought ${bought} of this product and ${already} already carry serials, so ${serials.length} new serial(s) is too many`,
+        );
+      }
+    }
+    await this.registerUnits(tx, {
+      productId: item.productId,
+      serials,
+      source: purchase
+        ? ProductUnitSource.PURCHASE
+        : ProductUnitSource.OPENING_STOCK,
+      receivedAt: purchase?.purchaseDate ?? params.purchaseReturn.returnDate,
+      adminId: params.adminId,
+      purchaseId: purchase ? (purchaseId ?? undefined) : undefined,
+      documentRef:
+        purchase?.invoiceNumber ?? params.purchaseReturn.returnNumber,
+      partyName: params.supplierName,
+      reason: `Registered while returning on ${params.purchaseReturn.returnNumber}`,
+      amount: item.unitCost,
+      // Stock has already moved in this transaction; the shelf guard checks the end state.
+      skipShelfCheck: true,
+    });
   }
 
   /** §6.4 reversal for a purchase return being edited, deleted or reinstated. */

@@ -11,6 +11,18 @@ import {
 } from './dto/balance-sheet-response.dto';
 
 const ZERO = new Prisma.Decimal(0);
+
+interface CostGapRow {
+  source: 'PURCHASE' | 'RETURN' | 'REPLACEMENT';
+  documentId: string | null;
+  reference: string;
+  date: Date;
+  productId: string;
+  productName: string;
+  quantity: number;
+  unitCost: Prisma.Decimal;
+  costPrice: Prisma.Decimal;
+}
 const TOLERANCE = new Prisma.Decimal('0.01');
 
 function money(value: Prisma.Decimal): string {
@@ -50,6 +62,8 @@ export class BalanceSheetService {
       inventoryRows,
       commissionAgg,
       timingRows,
+      costGapRows,
+      costGapLines,
     ] = await Promise.all([
       // §6.1, §6.3 — Cash & Bank, Cheques in Hand. Unchanged existing service.
       this.liquidCashService.getSummary(),
@@ -88,6 +102,51 @@ export class BalanceSheetService {
         JOIN "Product" p ON p.id = oi."productId"
         WHERE o.status IN ('APPROVED', 'PACKED', 'DELIVERED')
       `,
+      // Cost price gap: stock and cost of sales use Product.costPrice, but what
+      // we owe a supplier uses the bill's unitCost. Per line, (costPrice −
+      // unitCost) × quantity: purchases and replacements add it, returns take
+      // it off. Read only.
+      this.prisma.$queryRaw<
+        {
+          purchases: Prisma.Decimal | null;
+          returns: Prisma.Decimal | null;
+          replacements: Prisma.Decimal | null;
+        }[]
+      >`
+        SELECT
+          (SELECT SUM(i.quantity * (p."costPrice" - i."unitCost")) FROM "PurchaseItem" i
+             JOIN "Product" p ON p.id = i."productId") AS purchases,
+          (SELECT SUM(i.quantity * (p."costPrice" - i."unitCost")) FROM "PurchaseReturnItem" i
+             JOIN "Product" p ON p.id = i."productId") AS returns,
+          (SELECT SUM(i.quantity * (p."costPrice" - i."unitCost")) FROM "PurchaseReturnReplacementItem" i
+             JOIN "Product" p ON p.id = i."productId") AS replacements
+      `,
+      // The lines behind that gap, biggest first, so they can be checked.
+      this.prisma.$queryRaw<CostGapRow[]>`
+        SELECT * FROM (
+          SELECT 'PURCHASE' AS source, pu.id AS "documentId", pu."invoiceNumber" AS reference,
+                 pu."purchaseDate" AS date, p.id AS "productId", p.name AS "productName",
+                 i.quantity, i."unitCost", p."costPrice"
+          FROM "PurchaseItem" i JOIN "Product" p ON p.id = i."productId"
+          JOIN "Purchase" pu ON pu.id = i."purchaseId"
+          WHERE i."unitCost" <> p."costPrice"
+          UNION ALL
+          SELECT 'RETURN', r."purchaseId", r."returnNumber", r."returnDate", p.id, p.name,
+                 i.quantity, i."unitCost", p."costPrice"
+          FROM "PurchaseReturnItem" i JOIN "Product" p ON p.id = i."productId"
+          JOIN "PurchaseReturn" r ON r.id = i."purchaseReturnId"
+          WHERE i."unitCost" <> p."costPrice"
+          UNION ALL
+          SELECT 'REPLACEMENT', r."purchaseId", r."returnNumber", rep."receivedDate", p.id, p.name,
+                 i.quantity, i."unitCost", p."costPrice"
+          FROM "PurchaseReturnReplacementItem" i JOIN "Product" p ON p.id = i."productId"
+          JOIN "PurchaseReturnReplacement" rep ON rep.id = i."replacementId"
+          JOIN "PurchaseReturn" r ON r.id = rep."purchaseReturnId"
+          WHERE i."unitCost" <> p."costPrice"
+        ) gaps
+        ORDER BY ABS(quantity * ("costPrice" - "unitCost")) DESC
+        LIMIT 20
+      `,
     ]);
 
     // ---- Assets (§6) ----
@@ -111,11 +170,17 @@ export class BalanceSheetService {
     const accountsReceivable = (arAgg._sum.outstandingBalance ?? ZERO).add(
       customerAdvances,
     );
-    const inventory = inventoryRows[0]?.value ?? ZERO;
+    const inventory = inventoryRows?.[0]?.value ?? ZERO;
     const supplierAdvances = new Prisma.Decimal(
       creditBalance.supplierReceivables,
     );
+    // Stock already taken off the shelf for orders not yet completed
+    // (APPROVED/PACKED/DELIVERED): still the business's until the sale is
+    // booked at COMPLETED, so it stays an asset, at cost.
+    const stockOnOpenOrders = timingRows?.[0]?.value ?? ZERO;
+    const inFlightOrderCount = Number(timingRows?.[0]?.count ?? 0);
     const totalCurrentAssets = cashAndBank
+      .add(stockOnOpenOrders)
       .add(accountsReceivable)
       .add(chequesInHand)
       .add(refundChequesReceivable)
@@ -168,11 +233,31 @@ export class BalanceSheetService {
     const liabilitiesAndEquity = totalLiabilities.add(totalEquity);
     const rawDifference = totalAssets.sub(liabilitiesAndEquity);
 
-    // Known difference #1 — order-timing gap (§12/§13.2): inventory already reduced for
-    // in-flight orders, but neither AR nor accumulated earnings reflects them yet.
-    const inFlightReservedCost = timingRows[0]?.value ?? ZERO;
-    const knownOrderTimingDifference = inFlightReservedCost.neg();
-    const inFlightOrderCount = Number(timingRows[0]?.count ?? 0);
+    // Known difference #1 — cost price gap: stock and profit use the product's
+    // current cost price, payables use what the bill said. Explained, line by
+    // line, in costPriceGaps; fixing a wrong cost price removes it.
+    const gap = costGapRows?.[0];
+    const knownCostPriceDifference = (gap?.purchases ?? ZERO)
+      .sub(gap?.returns ?? ZERO)
+      .add(gap?.replacements ?? ZERO);
+    const costPriceGaps = (costGapLines ?? []).map((row) => {
+      const unitCost = new Prisma.Decimal(row.unitCost);
+      const costPrice = new Prisma.Decimal(row.costPrice);
+      const perUnit = costPrice.sub(unitCost);
+      const sign = row.source === 'RETURN' ? -1 : 1;
+      return {
+        source: row.source,
+        documentId: row.documentId,
+        reference: row.reference,
+        date: new Date(row.date).toISOString(),
+        productId: row.productId,
+        productName: row.productName,
+        quantity: Number(row.quantity),
+        unitCost: money(unitCost),
+        costPrice: money(costPrice),
+        difference: money(perUnit.mul(row.quantity).mul(sign)),
+      };
+    });
 
     // Known difference #2 — unallocated investor profit share (§13.6 addendum, discovered
     // during implementation): assertProfitShareWithinLimit (investors.service.ts) only
@@ -198,7 +283,7 @@ export class BalanceSheetService {
       creditBalance.totalTransportCharges,
     );
 
-    const knownDifference = knownOrderTimingDifference
+    const knownDifference = knownCostPriceDifference
       .add(knownUnallocatedEquityDifference)
       .add(knownTransportChargeDifference);
     const unexplainedDifference = rawDifference.sub(knownDifference);
@@ -240,6 +325,7 @@ export class BalanceSheetService {
       assets: {
         current: {
           cashAndBank: money(cashAndBank),
+          stockOnOpenOrders: money(stockOnOpenOrders),
           accountsReceivable: money(accountsReceivable),
           chequesInHand: money(chequesInHand),
           refundChequesReceivable: money(refundChequesReceivable),
@@ -288,7 +374,8 @@ export class BalanceSheetService {
         rawDifference: money(rawDifference),
       },
       reconciliation: {
-        knownOrderTimingDifference: money(knownOrderTimingDifference),
+        knownCostPriceDifference: money(knownCostPriceDifference),
+        costPriceGaps,
         knownUnallocatedEquityDifference: money(
           knownUnallocatedEquityDifference,
         ),
@@ -305,6 +392,11 @@ export class BalanceSheetService {
           includedInTotals: false,
           pendingOrApprovedLineCount: commissionPayableCount,
         },
+      },
+      counts: {
+        customerCheques: Number(liquidCash.pendingDealerChequeCount ?? 0),
+        supplierCheques: Number(liquidCash.pendingSupplierChequeCount ?? 0),
+        openOrders: inFlightOrderCount,
       },
       accountingWarnings,
       unsupported: [

@@ -16,6 +16,9 @@ import { CreateSettlementDto } from './dto/create-settlement.dto';
 import { UpdateChequeStatusDto } from './dto/update-cheque-status.dto';
 import { QueryCreditsDto } from './dto/query-credits.dto';
 import { QuerySettlementsDto } from './dto/query-settlements.dto';
+import { QueryStatementDto } from './dto/query-statement.dto';
+import { buildSupplierStatement } from './supplier-statement';
+import { PrismaService } from '../prisma/prisma.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -27,7 +30,10 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 @Roles(Role.ADMIN)
 @Controller('credits')
 export class CreditsController {
-  constructor(private creditsService: CreditsService) {}
+  constructor(
+    private creditsService: CreditsService,
+    private prisma: PrismaService,
+  ) {}
 
   @Get()
   @ApiOperation({ summary: 'Per-supplier credit (payable) balances' })
@@ -52,6 +58,18 @@ export class CreditsController {
   })
   getSupplierDetail(@Param('supplierId') supplierId: string) {
     return this.creditsService.getSupplierDetail(supplierId);
+  }
+
+  @Get(':supplierId/statement')
+  @ApiOperation({
+    summary:
+      'Statement of account: dated ledger with running balance, pending cheques, summary (read only)',
+  })
+  getStatement(
+    @Param('supplierId') supplierId: string,
+    @Query() query: QueryStatementDto,
+  ) {
+    return buildSupplierStatement(this.prisma, supplierId, query);
   }
 
   @Get(':supplierId/settlements')

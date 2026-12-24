@@ -18,6 +18,8 @@ export interface BalanceSheetResponse {
   assets: {
     current: {
       cashAndBank: string;
+      /** Stock taken for orders not yet completed (APPROVED/PACKED/DELIVERED), at cost. */
+      stockOnOpenOrders: string;
       accountsReceivable: string;
       chequesInHand: string;
       /** Supplier refund cheques received, not yet cleared. */
@@ -86,12 +88,29 @@ export interface BalanceSheetResponse {
    * can see which one (if either) explains a nonzero rawDifference.
    */
   reconciliation: {
-    knownOrderTimingDifference: string;
+    /** Stock and profit use the current cost price, payables the bill's cost: Σ (costPrice − unitCost) × qty. */
+    knownCostPriceDifference: string;
+    /** The bill, return and replacement lines behind knownCostPriceDifference, biggest first (up to 20). */
+    costPriceGaps: {
+      source: 'PURCHASE' | 'RETURN' | 'REPLACEMENT';
+      /** The purchase the line belongs to. */
+      documentId: string | null;
+      reference: string;
+      date: string;
+      productId: string;
+      productName: string;
+      quantity: number;
+      unitCost: string;
+      costPrice: string;
+      /** Signed effect on assets less liabilities and equity. */
+      difference: string;
+    }[];
     knownUnallocatedEquityDifference: string;
     /** Transport charges deducted from payables with no recorded counterpart (LC-08). */
     knownTransportChargeDifference: string;
     knownDifference: string;
     unexplainedDifference: string;
+    /** Orders whose stock is in stockOnOpenOrders. */
     inFlightOrderCount: number;
     investorPercentageTotal: string;
     status: ReconciliationStatus;
@@ -109,6 +128,12 @@ export interface BalanceSheetResponse {
     };
   };
 
+  /** How many items sit behind a few lines, for plain labels. */
+  counts: {
+    customerCheques: number;
+    supplierCheques: number;
+    openOrders: number;
+  };
   accountingWarnings: string[];
   unsupported: string[];
 }
