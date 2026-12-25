@@ -291,8 +291,15 @@ export class CreditsService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
 
+    const categoryFilter: Prisma.SupplierPaymentWhereInput = query.categoryId
+      ? {
+          categoryId:
+            query.categoryId.toUpperCase() === 'NONE' ? null : query.categoryId,
+        }
+      : {};
     const where: Prisma.SupplierPaymentWhereInput = {
       supplierId,
+      ...categoryFilter,
       ...(query.mode && { mode: query.mode }),
       ...(query.chequeStatus && { chequeStatus: query.chequeStatus }),
       ...(query.search && {
@@ -312,17 +319,116 @@ export class CreditsService {
           ]
         : [{ paymentDate: sortOrder }, { createdAt: 'desc' }];
 
-    const [data, total] = await this.prisma.$transaction([
+    // Chip counts for this supplier, before the category filter so the
+    // chips stay put while one is picked.
+    const { categoryId: _ignored, ...scope } = where;
+    void _ignored;
+    const [data, total, byCategory] = await this.prisma.$transaction([
       this.prisma.supplierPayment.findMany({
         where,
         orderBy,
         skip: (page - 1) * limit,
         take: limit,
+        include: { category: { select: { id: true, name: true } } },
       }),
       this.prisma.supplierPayment.count({ where }),
+      this.prisma.supplierPayment.groupBy({
+        by: ['categoryId'],
+        where: scope,
+        orderBy: { categoryId: 'asc' },
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
     ]);
 
-    return paginate(data, total, page, limit);
+    return {
+      ...paginate(data, total, page, limit),
+      categoryCounts: byCategory.map((row) => ({
+        categoryId: row.categoryId,
+        count: typeof row._count === 'object' ? (row._count._all ?? 0) : 0,
+        amount: row._sum?.amount ?? new Prisma.Decimal(0),
+      })),
+    };
+  }
+
+  /** Saved payment categories, most used first, with how many payments use each. */
+  async paymentCategories() {
+    const rows = await this.prisma.supplierPaymentCategory.findMany({
+      include: { _count: { select: { payments: true } } },
+    });
+    return rows
+      .map((row) => ({
+        id: row.id,
+        name: row.name,
+        count: row._count.payments,
+        createdAt: row.createdAt,
+      }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
+
+  async createPaymentCategory(name: string, adminId: string) {
+    const clean = name.trim().replace(/\s+/g, ' ');
+    if (!clean) throw new BadRequestException('Give the category a name');
+    const key = clean.toLowerCase();
+    const existing = await this.prisma.supplierPaymentCategory.findUnique({
+      where: { key },
+    });
+    if (existing) return existing;
+    return this.prisma.supplierPaymentCategory.create({
+      data: { name: clean, key, createdByAdminId: adminId },
+    });
+  }
+
+  /** Only while no payment uses it, so removing never changes a payment. */
+  async deletePaymentCategory(id: string) {
+    const category = await this.prisma.supplierPaymentCategory.findUnique({
+      where: { id },
+      include: { _count: { select: { payments: true } } },
+    });
+    if (!category) throw new NotFoundException('Category not found');
+    if (category._count.payments > 0) {
+      throw new BadRequestException(
+        `${category.name} is used by ${category._count.payments} payment(s). Move them to another category first`,
+      );
+    }
+    await this.prisma.supplierPaymentCategory.delete({ where: { id } });
+    return { id };
+  }
+
+  /** Changes what a payment was for; amount, cheque and balances stay as they are. */
+  async updateSettlementCategory(
+    paymentId: string,
+    categoryId: string | null,
+    adminId: string,
+  ) {
+    const payment = await this.prisma.supplierPayment.findUnique({
+      where: { id: paymentId },
+      select: { id: true, supplierId: true },
+    });
+    if (!payment) throw new NotFoundException('Settlement not found');
+    const category = categoryId
+      ? await this.prisma.supplierPaymentCategory.findUnique({
+          where: { id: categoryId },
+        })
+      : null;
+    if (categoryId && !category)
+      throw new BadRequestException('Category not found');
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await tx.supplierPayment.update({
+        where: { id: paymentId },
+        data: { categoryId },
+        include: { category: { select: { id: true, name: true } } },
+      });
+      await this.activityLogService.log(tx, {
+        adminId,
+        action: 'UPDATED_SUPPLIER_SETTLEMENT_CATEGORY',
+        targetId: paymentId,
+        details: category
+          ? `Settlement marked as ${category.name}`
+          : 'Settlement category cleared',
+      });
+      return updated;
+    }, TRANSACTION_OPTIONS);
   }
 
   async createSettlement(
@@ -341,6 +447,13 @@ export class CreditsService {
       );
     }
     assertNotFutureBusinessDate(dto.paymentDate, 'Payment date');
+    if (dto.categoryId) {
+      const category = await this.prisma.supplierPaymentCategory.findUnique({
+        where: { id: dto.categoryId },
+        select: { id: true },
+      });
+      if (!category) throw new BadRequestException('Category not found');
+    }
 
     const amount = new Prisma.Decimal(dto.amount);
 
@@ -393,6 +506,7 @@ export class CreditsService {
               : undefined,
           bankName: dto.mode === 'CHEQUE' ? dto.bankName?.trim() || null : null,
           remarks: dto.remarks,
+          categoryId: dto.categoryId ?? null,
         },
       });
 

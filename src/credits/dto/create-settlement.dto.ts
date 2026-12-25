@@ -7,6 +7,7 @@ import {
   IsOptional,
   IsString,
   MaxLength,
+  IsUUID,
 } from 'class-validator';
 import { IsMoneyAmount } from '../../common/decorators/is-money-amount.decorator';
 
@@ -48,6 +49,13 @@ export class CreateSettlementDto {
   @IsOptional()
   @IsString()
   remarks?: string;
+
+  @ApiPropertyOptional({
+    description: 'What it was for: a saved supplier payment category',
+  })
+  @IsOptional()
+  @IsUUID()
+  categoryId?: string;
 
   @ApiPropertyOptional({
     description:

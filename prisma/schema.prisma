@@ -648,9 +648,9 @@ model PaymentRevision {
 }
 
 model SupplierPayment {
-  id                    String        @id @default(uuid())
+  id                    String                   @id @default(uuid())
   supplierId            String
-  supplier              Supplier      @relation(fields: [supplierId], references: [id])
+  supplier              Supplier                 @relation(fields: [supplierId], references: [id])
   amount                Decimal
   mode                  PaymentMode
   reference             String?
@@ -662,11 +662,28 @@ model SupplierPayment {
   // Cheque settlements only; null on rows recorded before it existed.
   bankName              String?
   remarks               String?
-  createdAt             DateTime      @default(now())
+  /// What the payment was for (Bill payment, Transport charge...). A label
+  /// only: balances and cash work the same with or without it.
+  categoryId            String?
+  category              SupplierPaymentCategory? @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  createdAt             DateTime                 @default(now())
 
   @@index([supplierId])
   @@index([paymentDate])
   @@index([chequeStatusUpdatedAt])
+  @@index([categoryId])
+}
+
+/// A named purpose for supplier payments the admin saved. Removable only
+/// while no payment uses it, so removing one never changes a payment.
+model SupplierPaymentCategory {
+  id               String            @id @default(uuid())
+  name             String
+  /// lower(trim(name)), one per name.
+  key              String            @unique
+  createdByAdminId String?
+  createdAt        DateTime          @default(now())
+  payments         SupplierPayment[]
 }
 
 model Investor {

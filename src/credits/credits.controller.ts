@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -17,6 +18,10 @@ import { UpdateChequeStatusDto } from './dto/update-cheque-status.dto';
 import { QueryCreditsDto } from './dto/query-credits.dto';
 import { QuerySettlementsDto } from './dto/query-settlements.dto';
 import { QueryStatementDto } from './dto/query-statement.dto';
+import {
+  CreatePaymentCategoryDto,
+  UpdateSettlementCategoryDto,
+} from './dto/payment-category.dto';
 import { buildSupplierStatement } from './supplier-statement';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
@@ -49,6 +54,50 @@ export class CreditsController {
   })
   sendChequeReminders() {
     return this.creditsService.sendChequeDepositReminders();
+  }
+
+  // Before :supplierId so "payment-categories" is not read as a supplier id.
+  @Get('payment-categories')
+  @ApiOperation({
+    summary:
+      'Saved supplier payment categories, with how many payments use each',
+  })
+  paymentCategories() {
+    return this.creditsService.paymentCategories();
+  }
+
+  @Post('payment-categories')
+  @ApiOperation({
+    summary: 'Save a supplier payment category (Transport charge...)',
+  })
+  createPaymentCategory(
+    @Body() dto: CreatePaymentCategoryDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.creditsService.createPaymentCategory(dto.name, adminId);
+  }
+
+  @Delete('payment-categories/:id')
+  @ApiOperation({ summary: 'Remove a payment category no payment uses' })
+  deletePaymentCategory(@Param('id', ParseUUIDPipe) id: string) {
+    return this.creditsService.deletePaymentCategory(id);
+  }
+
+  @Patch('settlements/:paymentId/category')
+  @ApiOperation({
+    summary:
+      'Change what a settlement was for; amounts and balances stay the same',
+  })
+  updateSettlementCategory(
+    @Param('paymentId', ParseUUIDPipe) paymentId: string,
+    @Body() dto: UpdateSettlementCategoryDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.creditsService.updateSettlementCategory(
+      paymentId,
+      dto.categoryId,
+      adminId,
+    );
   }
 
   @Get(':supplierId')

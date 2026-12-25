@@ -99,6 +99,7 @@ export async function buildSupplierStatement(
       prisma.supplierPayment.findMany({
         where: { supplierId, paymentDate: upTo },
         orderBy: [{ paymentDate: 'asc' }, { createdAt: 'asc' }],
+        include: { category: { select: { name: true } } },
       }),
       prisma.refund.findMany({
         where: {
@@ -202,8 +203,12 @@ export async function buildSupplierStatement(
 
   for (const pay of payments) {
     const amount = money(pay.amount);
+    // What it was for, then the note: "Transport charge, lorry to Kalmunai".
+    const note = [pay.category?.name, pay.remarks?.trim()]
+      .filter(Boolean)
+      .join(', ');
     if (pay.mode === PaymentMode.CHEQUE) {
-      const description = pay.remarks?.trim() || 'Cheque issued';
+      const description = note || 'Cheque issued';
       if (pay.chequeStatus === ChequeStatus.PENDING) {
         pending.push({
           date: businessDateOf(pay.paymentDate),
@@ -252,8 +257,7 @@ export async function buildSupplierStatement(
       reference: pay.reference ?? '',
       type: pay.mode === PaymentMode.CASH ? 'CASH' : 'TRANSFER',
       description:
-        pay.remarks?.trim() ||
-        (pay.mode === PaymentMode.CASH ? 'Cash paid' : 'Bank transfer'),
+        note || (pay.mode === PaymentMode.CASH ? 'Cash paid' : 'Bank transfer'),
       mode: MODE_LABEL[pay.mode],
       quantity: null,
       unitPrice: null,
