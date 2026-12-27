@@ -1772,6 +1772,8 @@ export class ProductUnitsService {
         await this.lifecycle.lockOrder(tx, orderId);
         const order = await this.lifecycle.loadOrderContext(tx, orderId);
         const totals = { added: 0, removed: 0, registered: 0 };
+        const addedSerials: string[] = [];
+        const removedSerials: string[] = [];
         for (const line of lines) {
           const result = await this.lifecycle.setOrderLineUnits(
             tx,
@@ -1783,13 +1785,23 @@ export class ProductUnitsService {
           totals.added += result.added;
           totals.removed += result.removed;
           totals.registered += result.registered;
+          addedSerials.push(...result.addedSerials);
+          removedSerials.push(...result.removedSerials);
         }
         if (totals.added + totals.removed > 0) {
           await this.activityLogService.log(tx, {
             adminId,
             action: 'ASSIGNED_SERIALS',
             targetId: orderId,
-            details: `Order ${order.orderNumber}: ${totals.added} serial(s) assigned, ${totals.removed} removed${totals.registered ? `, ${totals.registered} newly registered` : ''}`,
+            details: [
+              `Order ${order.orderNumber}: ${totals.added} serial(s) assigned, ${totals.removed} removed${totals.registered ? `, ${totals.registered} newly registered` : ''}`,
+              addedSerials.length ? `Assigned: ${addedSerials.join(', ')}` : '',
+              removedSerials.length
+                ? `Removed: ${removedSerials.join(', ')}`
+                : '',
+            ]
+              .filter(Boolean)
+              .join('. '),
           });
         }
         return totals;

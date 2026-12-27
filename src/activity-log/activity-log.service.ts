@@ -21,6 +21,19 @@ import {
 } from './activity-targets';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Serial events saved with an entry sit within this of it (same transaction). */
+const SAME_SAVE_MS = 2 * 60 * 1000;
+
+/** A serial an entry changed, rebuilt from the serial's own history. */
+export interface ActivitySerialChange {
+  unitId: string;
+  serialNumber: string;
+  productName: string;
+  /** ProductUnitEventType, e.g. ASSIGNED_TO_ORDER or UNASSIGNED_FROM_ORDER. */
+  change: string;
+  /** First registered in the same save. */
+  newlyRegistered: boolean;
+}
 const ADMIN_SELECT = { select: { id: true, name: true, email: true } };
 
 type TransactionClient = Prisma.TransactionClient;
@@ -112,7 +125,91 @@ export class ActivityLogService {
           where: { targetId: log.targetId },
         })
       : 0;
-    return { ...entry, history, historyTotal };
+    const serials = await this.serialChanges(log);
+    return { ...entry, history, historyTotal, serials };
+  }
+
+  /**
+   * Which serials an entry moved. Older entries only saved counts, but every
+   * serial change also writes its own event (same admin, same record, same
+   * transaction), so those events name them. An event belongs to the entry
+   * on that record closest to it in time, so two saves a minute apart don't
+   * share serials.
+   */
+  private async serialChanges(log: {
+    id: string;
+    adminId: string;
+    targetId: string | null;
+    createdAt: Date;
+  }): Promise<ActivitySerialChange[]> {
+    if (!log.targetId) return [];
+    const from = new Date(log.createdAt.getTime() - SAME_SAVE_MS);
+    const to = new Date(log.createdAt.getTime() + SAME_SAVE_MS);
+    const events = await this.prisma.productUnitEvent.findMany({
+      where: {
+        adminId: log.adminId,
+        createdAt: { gte: from, lte: to },
+        OR: [{ documentId: log.targetId }, { unitId: log.targetId }],
+        type: { not: 'REGISTERED' },
+      },
+      select: {
+        unitId: true,
+        type: true,
+        createdAt: true,
+        unit: {
+          select: { serialNumber: true, product: { select: { name: true } } },
+        },
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 500,
+    });
+    if (events.length === 0) return [];
+
+    const neighbours = await this.prisma.activityLog.findMany({
+      where: {
+        targetId: log.targetId,
+        adminId: log.adminId,
+        createdAt: {
+          gte: new Date(from.getTime() - SAME_SAVE_MS),
+          lte: new Date(to.getTime() + SAME_SAVE_MS),
+        },
+      },
+      select: { id: true, createdAt: true },
+    });
+    const nearest = (at: Date) =>
+      neighbours.reduce((best, n) =>
+        Math.abs(n.createdAt.getTime() - at.getTime()) <
+        Math.abs(best.createdAt.getTime() - at.getTime())
+          ? n
+          : best,
+      ).id;
+    const mine = events.filter((e) => nearest(e.createdAt) === log.id);
+    if (mine.length === 0) return [];
+
+    const registered = await this.prisma.productUnitEvent.findMany({
+      where: {
+        unitId: { in: mine.map((e) => e.unitId) },
+        type: 'REGISTERED',
+        createdAt: { gte: from, lte: to },
+      },
+      select: { unitId: true },
+    });
+    const fresh = new Set(registered.map((r) => r.unitId));
+    const seen = new Set<string>();
+    const out: ActivitySerialChange[] = [];
+    for (const e of mine) {
+      const key = `${e.unitId}:${e.type}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        unitId: e.unitId,
+        serialNumber: e.unit.serialNumber,
+        productName: e.unit.product.name,
+        change: e.type,
+        newlyRegistered: fresh.has(e.unitId),
+      });
+    }
+    return out;
   }
 
   /** Counts for the tiles: today, the last 7 days and everything. */
