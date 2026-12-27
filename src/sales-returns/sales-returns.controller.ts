@@ -4,6 +4,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -12,6 +13,8 @@ import {
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
 import { SalesReturnsService } from './sales-returns.service';
+import { WarrantyExchangeService } from './warranty-exchange.service';
+import { WarrantyExchangeDto } from './dto/warranty-exchange.dto';
 import { CreateSalesReturnDto } from './dto/create-sales-return.dto';
 import { UpdateSalesReturnDto } from './dto/update-sales-return.dto';
 import { PaginationQueryDto } from '../common/dto/pagination-query.dto';
@@ -26,7 +29,23 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 @Roles(Role.ADMIN)
 @Controller('sales-returns')
 export class SalesReturnsController {
-  constructor(private salesReturnsService: SalesReturnsService) {}
+  constructor(
+    private salesReturnsService: SalesReturnsService,
+    private warrantyExchange: WarrantyExchangeService,
+  ) {}
+
+  @Post('warranty-exchange/:orderId')
+  @ApiOperation({
+    summary:
+      'Warranty replacement with another product: defective unit back as stock, new product out, invoice changes by the price chosen minus the old unit',
+  })
+  exchange(
+    @Param('orderId', ParseUUIDPipe) orderId: string,
+    @Body() dto: WarrantyExchangeDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.warrantyExchange.exchange(orderId, dto, adminId);
+  }
 
   @Post()
   @ApiOperation({

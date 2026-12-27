@@ -97,7 +97,7 @@ export class ProductUnitsService {
   // Idempotency (Bar_code_plan.md §9 / D8)
   // ---------------------------------------------------------------------
 
-  private async idempotent<T>(
+  async idempotent<T>(
     key: string,
     adminId: string,
     operation: string,
