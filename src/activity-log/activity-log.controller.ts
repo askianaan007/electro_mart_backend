@@ -3,6 +3,8 @@ import {
   Controller,
   Delete,
   Get,
+  Param,
+  ParseUUIDPipe,
   Query,
   UseGuards,
 } from '@nestjs/common';
@@ -34,6 +36,27 @@ export class ActivityLogController {
   @ApiOperation({ summary: 'List admins for filtering the activity log' })
   listAdmins() {
     return this.activityLogService.listAdmins();
+  }
+
+  @Get('summary')
+  @ApiOperation({ summary: 'Entry counts: today, last 7 days, all' })
+  summary() {
+    return this.activityLogService.summary();
+  }
+
+  @Get('actions')
+  @ApiOperation({ summary: 'Every logged action with its count' })
+  actions() {
+    return this.activityLogService.actions();
+  }
+
+  // Declared after the fixed paths so they aren't read as an id.
+  @Get(':id')
+  @ApiOperation({
+    summary: 'One entry, what it points at, and the history of that record',
+  })
+  findOne(@Param('id', ParseUUIDPipe) id: string) {
+    return this.activityLogService.findOne(id);
   }
 
   @Delete()
