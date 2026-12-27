@@ -9,7 +9,19 @@ import { PrismaService } from '../prisma/prisma.service';
 import { QueryActivityLogDto } from './dto/query-activity-log.dto';
 import { paginate } from '../common/utils/paginate';
 import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
-import { businessDateRange } from '../common/utils/business-date';
+import {
+  businessDateRange,
+  businessToday,
+  startOfBusinessDay,
+} from '../common/utils/business-date';
+import {
+  ActivityTarget,
+  idsInText,
+  resolveActivityTargets,
+} from './activity-targets';
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const ADMIN_SELECT = { select: { id: true, name: true, email: true } };
 
 type TransactionClient = Prisma.TransactionClient;
 
@@ -34,6 +46,7 @@ export class ActivityLogService {
     const limit = query.limit ?? 20;
 
     const actions = query.action?.split(',').filter(Boolean);
+    const search = query.search?.trim();
 
     const where: Prisma.ActivityLogWhereInput = {
       ...(actions &&
@@ -44,10 +57,19 @@ export class ActivityLogService {
       ...((query.dateFrom || query.dateTo) && {
         createdAt: businessDateRange(query.dateFrom, query.dateTo),
       }),
-      ...(query.search && {
+      ...(search && {
         OR: [
-          { details: { contains: query.search, mode: 'insensitive' } },
-          { action: { contains: query.search, mode: 'insensitive' } },
+          { details: { contains: search, mode: 'insensitive' } },
+          {
+            action: {
+              contains: search.replace(/\s+/g, '_'),
+              mode: 'insensitive',
+            },
+          },
+          { admin: { name: { contains: search, mode: 'insensitive' } } },
+          ...(/^[0-9a-f-]{36}$/i.test(search)
+            ? [{ targetId: search.toLowerCase() }]
+            : []),
         ],
       }),
     };
@@ -55,7 +77,7 @@ export class ActivityLogService {
     const [data, total] = await this.prisma.$transaction([
       this.prisma.activityLog.findMany({
         where,
-        include: { admin: { select: { id: true, name: true, email: true } } },
+        include: { admin: ADMIN_SELECT },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
         take: limit,
@@ -63,7 +85,98 @@ export class ActivityLogService {
       this.prisma.activityLog.count({ where }),
     ]);
 
-    return paginate(data, total, page, limit);
+    return paginate(await this.withTargets(data), total, page, limit);
+  }
+
+  /**
+   * One entry with what it points at, and the other entries about the same
+   * record, newest first, so its whole story reads in one place.
+   */
+  async findOne(id: string) {
+    const log = await this.prisma.activityLog.findUnique({
+      where: { id },
+      include: { admin: ADMIN_SELECT },
+    });
+    if (!log) throw new NotFoundException('Activity entry not found');
+    const history = log.targetId
+      ? await this.prisma.activityLog.findMany({
+          where: { targetId: log.targetId },
+          include: { admin: ADMIN_SELECT },
+          orderBy: { createdAt: 'desc' },
+          take: 30,
+        })
+      : [];
+    const [entry] = await this.withTargets([log]);
+    const historyTotal = log.targetId
+      ? await this.prisma.activityLog.count({
+          where: { targetId: log.targetId },
+        })
+      : 0;
+    return { ...entry, history, historyTotal };
+  }
+
+  /** Counts for the tiles: today, the last 7 days and everything. */
+  async summary() {
+    const todayStart = startOfBusinessDay(businessToday());
+    const weekStart = new Date(todayStart.getTime() - 6 * DAY_MS);
+    const [today, week, total, admins] = await this.prisma.$transaction([
+      this.prisma.activityLog.count({
+        where: { createdAt: { gte: todayStart } },
+      }),
+      this.prisma.activityLog.count({
+        where: { createdAt: { gte: weekStart } },
+      }),
+      this.prisma.activityLog.count(),
+      this.prisma.activityLog.groupBy({
+        by: ['adminId'],
+        where: { createdAt: { gte: weekStart } },
+        orderBy: { adminId: 'asc' },
+      }),
+    ]);
+    const removals = await this.prisma.activityLog.count({
+      where: {
+        createdAt: { gte: weekStart },
+        OR: ['DELETED', 'REMOVED', 'REVERSED', 'CLEARED', 'UNDID'].map(
+          (word) => ({ action: { contains: word } }),
+        ),
+      },
+    });
+    return { today, week, total, removals, activeAdmins: admins.length };
+  }
+
+  /** Every action that has been logged, with how often, for the filters. */
+  async actions() {
+    const rows = await this.prisma.activityLog.groupBy({
+      by: ['action'],
+      _count: { _all: true },
+      orderBy: { action: 'asc' },
+    });
+    return rows.map((r) => ({ action: r.action, count: r._count._all }));
+  }
+
+  /** Adds `target` (what targetId is) and `mentions` (ids named in details). */
+  private async withTargets<
+    T extends { targetId: string | null; details: string | null },
+  >(logs: T[]) {
+    const mentioned = logs.map((log) => idsInText(log.details));
+    const targets = await resolveActivityTargets(this.prisma, [
+      ...logs.map((log) => log.targetId),
+      ...mentioned.flat(),
+    ]);
+    return logs.map((log, i) => {
+      const mentions: Record<string, ActivityTarget> = {};
+      for (const id of mentioned[i]) {
+        const target = targets.get(id);
+        if (target && id !== log.targetId?.toLowerCase()) mentions[id] = target;
+      }
+      return {
+        ...log,
+        target: log.targetId
+          ? (targets.get(log.targetId.toLowerCase()) ?? null)
+          : null,
+        mentions,
+      };
+    });
   }
 
   listAdmins() {
