@@ -1383,8 +1383,14 @@ export class ProductUnitsService {
     }, TRANSACTION_OPTIONS);
   }
 
-  /** Mistaken registration only (§6.3). */
-  async remove(id: string, adminId: string) {
+  /**
+   * Deletes a serial record only: product stock, orders and invoices keep
+   * their numbers (stock is counted apart from serials), so an order just
+   * shows one fewer serial. Refused once the serial is tied to a return,
+   * a warranty swap, a write-off or a replacement, whose records point at it.
+   * A full copy (unit and history) stays in the activity log.
+   */
+  async remove(id: string, adminId: string, reason?: string) {
     return this.prisma.$transaction(async (tx) => {
       await this.lifecycle.lockUnits(tx, [id]);
       const unit = await tx.productUnit.findUnique({
@@ -1393,32 +1399,49 @@ export class ProductUnitsService {
           events: true,
           replacedBy: { select: { id: true } },
           product: { select: { name: true } },
+          order: { select: { orderNumber: true } },
         },
       });
       if (!unit) throw new NotFoundException('Serial unit not found');
+      const deletable: ProductUnitStatus[] = [
+        ProductUnitStatus.IN_STOCK,
+        ProductUnitStatus.ALLOCATED,
+        ProductUnitStatus.SOLD,
+      ];
       const blocking: ProductUnitEventType[] = [
-        ProductUnitEventType.ASSIGNED_TO_ORDER,
         ProductUnitEventType.RETURNED_BY_DEALER,
+        ProductUnitEventType.DEALER_RETURN_REVERSED,
         ProductUnitEventType.RETURNED_TO_SUPPLIER,
+        ProductUnitEventType.SUPPLIER_RETURN_REVERSED,
+        ProductUnitEventType.SUPPLIER_RETURN_RELINKED,
         ProductUnitEventType.WARRANTY_SWAP_IN,
         ProductUnitEventType.WARRANTY_SWAP_OUT,
         ProductUnitEventType.WRITTEN_OFF,
+        ProductUnitEventType.WRITE_OFF_REVERSED,
       ];
       if (
-        unit.status !== ProductUnitStatus.IN_STOCK ||
+        !deletable.includes(unit.status) ||
         unit.events.some((e) => blocking.includes(e.type)) ||
         unit.replacedBy ||
-        unit.replacesUnitId
+        unit.replacesUnitId ||
+        unit.replacementId
       ) {
         throw new BadRequestException(
-          'This unit has sales, return or replacement history — correct its serial or write it off instead',
+          'This serial is part of a return, warranty swap, write-off or replacement, so it has to stay',
         );
       }
       await this.activityLogService.log(tx, {
         adminId,
         action: 'DELETED_SERIAL_UNIT',
-        targetId: id,
-        details: JSON.stringify({ reason: 'Mistaken registration', unit }),
+        targetId: unit.orderId ?? id,
+        details: JSON.stringify({
+          reason: reason?.trim() || 'Mistaken registration',
+          serialNumber: unit.serialNumber,
+          product: unit.product.name,
+          order: unit.order?.orderNumber ?? null,
+          stock: 'Unchanged',
+          unit,
+        }),
       });
       await tx.productUnitEvent.deleteMany({ where: { unitId: id } });
       await tx.productUnit.delete({ where: { id } });
