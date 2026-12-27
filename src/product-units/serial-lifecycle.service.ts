@@ -771,6 +771,11 @@ export class SerialLifecycleService {
       added: addIds.length,
       removed: toRemove.length,
       registered: registered.length,
+      addedSerials: [
+        ...existing.map((u) => u.serialNumber),
+        ...registered.map((u) => `${u.serialNumber} (new)`),
+      ],
+      removedSerials: toRemove.map((u) => u.serialNumber),
     };
   }
 
