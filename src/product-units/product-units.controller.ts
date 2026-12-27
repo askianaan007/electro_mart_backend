@@ -19,6 +19,7 @@ import {
   AssignOrderUnitsDto,
   QueryUnitsDto,
   RegisterUnitsDto,
+  RemoveUnitDto,
   SetConditionDto,
   SupplierReplacementDto,
   UpdateUnitDto,
@@ -137,13 +138,14 @@ export class ProductUnitsController {
   @Delete('product-units/:id')
   @ApiOperation({
     summary:
-      'Remove a mistakenly registered unit (no sales/return history only)',
+      'Delete a serial record (in stock, allocated or sold; no returns, swaps, write-offs or replacements). Stock counts and orders are unchanged.',
   })
   remove(
     @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser('sub') adminId: string,
+    @Body() dto: RemoveUnitDto = {},
   ) {
-    return this.productUnitsService.remove(id, adminId);
+    return this.productUnitsService.remove(id, adminId, dto.reason);
   }
 
   @Post('product-units/:id/condition')

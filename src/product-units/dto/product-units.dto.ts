@@ -254,6 +254,16 @@ export class OrderLineSerialsDto {
   serials: string[];
 }
 
+export class RemoveUnitDto {
+  @ApiPropertyOptional({
+    description: 'Why the serial record is deleted, e.g. "Wrong serial typed"',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(300)
+  reason?: string;
+}
+
 export class AssignOrderUnitsDto {
   @ApiProperty({ type: [OrderLineSerialsDto] })
   @IsArray()
