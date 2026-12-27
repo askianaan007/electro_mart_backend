@@ -295,6 +295,8 @@ export class WarrantyExchangeService {
             partyName: order.dealer.businessName,
             reason: dto.reason,
             faultNote: dto.faultNote?.trim() || null,
+            // The invoice change, for the return note.
+            amount: totalDelta,
             details: `Replaced by ${fresh.serialNumber}, ${priceNote}`,
           },
         );
