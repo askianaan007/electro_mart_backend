@@ -17,11 +17,12 @@ const COMMIT = process.argv.includes('--commit');
 
 const INVESTOR_NAMES = ['Amjath', 'Aski', 'Mubarak'] as const;
 
-const PROFIT_SHARE_PERCENTAGE: Record<(typeof INVESTOR_NAMES)[number], number> = {
-  Amjath: 33.33,
-  Aski: 33.33,
-  Mubarak: 33.33,
-};
+const PROFIT_SHARE_PERCENTAGE: Record<(typeof INVESTOR_NAMES)[number], number> =
+  {
+    Amjath: 33.33,
+    Aski: 33.33,
+    Mubarak: 33.33,
+  };
 
 async function main() {
   const existingCount = await prisma.investor.count();
@@ -32,11 +33,16 @@ async function main() {
     return;
   }
 
-  const percentageSum = Object.values(PROFIT_SHARE_PERCENTAGE).reduce((a, b) => a + b, 0);
+  const percentageSum = Object.values(PROFIT_SHARE_PERCENTAGE).reduce(
+    (a, b) => a + b,
+    0,
+  );
 
   console.log('--- Dry run summary ---');
   console.log(`Investors to create: ${INVESTOR_NAMES.join(', ')}`);
-  console.log(`Profit share percentages: ${JSON.stringify(PROFIT_SHARE_PERCENTAGE)} (sum = ${percentageSum}%)`);
+  console.log(
+    `Profit share percentages: ${JSON.stringify(PROFIT_SHARE_PERCENTAGE)} (sum = ${percentageSum}%)`,
+  );
   if (percentageSum !== 100) {
     console.warn(`WARNING: percentages sum to ${percentageSum}%, not 100%`);
   }
@@ -52,7 +58,9 @@ async function main() {
     const investor = await prisma.investor.create({
       data: { name, profitSharePercentage: PROFIT_SHARE_PERCENTAGE[name] },
     });
-    console.log(`Created investor ${name} (${investor.id}), share=${PROFIT_SHARE_PERCENTAGE[name]}%`);
+    console.log(
+      `Created investor ${name} (${investor.id}), share=${PROFIT_SHARE_PERCENTAGE[name]}%`,
+    );
   }
 
   console.log('\nDone.');

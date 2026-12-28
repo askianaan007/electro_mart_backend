@@ -26,7 +26,9 @@ const TRANSACTION_OPTIONS = { maxWait: 10000, timeout: 20000 };
 const ADMIN_EMAIL = 'electromarttrade@gmail.com';
 
 async function main() {
-  const admin = await prisma.admin.findUnique({ where: { email: ADMIN_EMAIL } });
+  const admin = await prisma.admin.findUnique({
+    where: { email: ADMIN_EMAIL },
+  });
   if (!admin) throw new Error(`Admin ${ADMIN_EMAIL} not found`);
 
   const salesReturns = await prisma.salesReturn.findMany({
@@ -104,7 +106,8 @@ async function main() {
       );
     }
 
-    const existingDelta = dealerDeltas.get(salesReturn.dealerId) ?? new Prisma.Decimal(0);
+    const existingDelta =
+      dealerDeltas.get(salesReturn.dealerId) ?? new Prisma.Decimal(0);
     dealerDeltas.set(salesReturn.dealerId, existingDelta.add(delta));
     if (salesReturn.order.invoice) {
       invoiceIdsToRecompute.add(salesReturn.order.invoice.id);
@@ -133,7 +136,9 @@ async function main() {
 
   for (const [dealerId, delta] of dealerDeltas) {
     if (delta.isZero()) continue;
-    const dealer = await prisma.dealer.findUniqueOrThrow({ where: { id: dealerId } });
+    const dealer = await prisma.dealer.findUniqueOrThrow({
+      where: { id: dealerId },
+    });
     console.log(
       `Dealer ${dealer.businessName}: outstandingBalance ${dealer.outstandingBalance.toString()} -> ${dealer.outstandingBalance.add(delta).toString()}`,
     );
@@ -182,7 +187,11 @@ async function main() {
     }
   }
 
-  console.log(COMMIT ? '\nDone — changes committed.' : '\nDry run only — pass --commit to apply.');
+  console.log(
+    COMMIT
+      ? '\nDone — changes committed.'
+      : '\nDry run only — pass --commit to apply.',
+  );
 }
 
 main()

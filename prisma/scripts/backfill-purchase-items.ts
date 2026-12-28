@@ -40,7 +40,10 @@ const PRODUCT_CODE_BY_SHEET_CODE: Record<string, string> = {
   '40SMART': 'EMX-SMTV-40-0001',
 };
 
-const BACKFILL: Record<string, { code: string; quantity: number; unitCost: number }[]> = {
+const BACKFILL: Record<
+  string,
+  { code: string; quantity: number; unitCost: number }[]
+> = {
   '0048': [
     { code: '32LED', quantity: 15, unitCost: 27500 },
     { code: '50LED', quantity: 2, unitCost: 108000 },
@@ -76,7 +79,9 @@ async function main() {
   for (const purchase of purchases) {
     const lines = BACKFILL[purchase.invoiceNumber];
     if (!lines) {
-      console.log(`? No backfill mapping for purchase ${purchase.invoiceNumber} — skipping`);
+      console.log(
+        `? No backfill mapping for purchase ${purchase.invoiceNumber} — skipping`,
+      );
       continue;
     }
     if (purchase._count.items > 0) {
@@ -88,7 +93,13 @@ async function main() {
       const productCode = PRODUCT_CODE_BY_SHEET_CODE[line.code];
       const product = productByCode.get(productCode)!;
       const lineTotal = line.quantity * line.unitCost;
-      return { productId: product.id, productName: product.name, quantity: line.quantity, unitCost: line.unitCost, lineTotal };
+      return {
+        productId: product.id,
+        productName: product.name,
+        quantity: line.quantity,
+        unitCost: line.unitCost,
+        lineTotal,
+      };
     });
     const computedTotal = items.reduce((sum, i) => sum + i.lineTotal, 0);
     const matchesStoredTotal = computedTotal === Number(purchase.totalValue);
@@ -97,7 +108,9 @@ async function main() {
       `${purchase.invoiceNumber}: computed ${computedTotal} vs stored ${purchase.totalValue.toString()} ${matchesStoredTotal ? 'OK' : '** MISMATCH **'}`,
     );
     for (const i of items) {
-      console.log(`    ${i.productName} x${i.quantity} @ ${i.unitCost} = ${i.lineTotal}`);
+      console.log(
+        `    ${i.productName} x${i.quantity} @ ${i.unitCost} = ${i.lineTotal}`,
+      );
     }
 
     if (COMMIT) {
@@ -115,7 +128,9 @@ async function main() {
   }
 
   console.log(`\n${backfilled} purchase(s) backfilled.`);
-  console.log(COMMIT ? 'Changes committed.' : 'Dry run only — pass --commit to apply.');
+  console.log(
+    COMMIT ? 'Changes committed.' : 'Dry run only — pass --commit to apply.',
+  );
 }
 
 main()
