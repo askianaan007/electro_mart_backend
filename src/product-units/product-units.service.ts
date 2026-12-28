@@ -19,6 +19,7 @@ import { TRANSACTION_OPTIONS } from '../common/constants/prisma';
 import { paginate } from '../common/utils/paginate';
 import {
   SERIAL_MAX_LENGTH,
+  addMonths,
   checkSerialFormat,
   normalizeSerial,
   normalizeSerialList,
@@ -553,7 +554,14 @@ export class ProductUnitsService {
               dealer: { select: { businessName: true } },
             },
           },
-          purchase: { select: { id: true, invoiceNumber: true } },
+          purchase: {
+            select: {
+              id: true,
+              invoiceNumber: true,
+              // Which supplier it came from, e.g. to send a defective one back.
+              supplier: { select: { id: true, name: true } },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,
@@ -1267,9 +1275,54 @@ export class ProductUnitsService {
       await this.lifecycle.lockUnits(tx, [id]);
       const unit = await tx.productUnit.findUnique({
         where: { id },
-        include: { events: true, product: { select: { name: true } } },
+        include: {
+          events: true,
+          product: { select: { name: true, warrantyMonths: true } },
+        },
       });
       if (!unit) throw new NotFoundException('Serial unit not found');
+
+      // Warranty from the day the customer sold the unit: the period comes from the product.
+      if (dto.customerSoldAt !== undefined) {
+        if (
+          dto.warrantyStartsAt !== undefined ||
+          dto.warrantyExpiresAt !== undefined
+        ) {
+          throw new BadRequestException(
+            'Give either the customer sale date or the warranty dates, not both',
+          );
+        }
+        const soldOn = new Date(dto.customerSoldAt);
+        if (soldOn.getTime() > Date.now() + 24 * 60 * 60 * 1000) {
+          throw new BadRequestException(
+            'The sale date cannot be in the future',
+          );
+        }
+        if (
+          unit.soldAt &&
+          soldOn.getTime() < unit.soldAt.getTime() - 24 * 60 * 60 * 1000
+        ) {
+          throw new BadRequestException(
+            `The customer can't have sold it before Electro Mart sold it to them (${fmtDate(unit.soldAt)})`,
+          );
+        }
+        if (!unit.product.warrantyMonths) {
+          throw new BadRequestException(
+            `${unit.product.name} has no warranty period. Set it on the product, or enter the dates by hand`,
+          );
+        }
+        dto.warrantyStartsAt = soldOn.toISOString();
+        dto.warrantyExpiresAt = addMonths(
+          soldOn,
+          unit.product.warrantyMonths,
+        ).toISOString();
+        const note = dto.reason?.trim();
+        dto.reason =
+          `Customer sold it on ${fmtDate(soldOn)}; ${unit.product.warrantyMonths}-month warranty${note ? `. ${note}` : ''}`.slice(
+            0,
+            500,
+          );
+      }
 
       const changes: string[] = [];
       const data: Prisma.ProductUnitUpdateInput = {};
@@ -1907,6 +1960,7 @@ export class ProductUnitsService {
         faultNote: true,
         eventDate: true,
         details: true,
+        amount: true,
         unit: {
           select: {
             id: true,
@@ -1921,6 +1975,7 @@ export class ProductUnitsService {
                 status: true,
                 source: true,
                 warrantyExpiresAt: true,
+                product: { select: { id: true, name: true } },
               },
             },
           },
@@ -1954,7 +2009,12 @@ export class ProductUnitsService {
           ? event.unit.replacedBy
           : null;
       const fromDetails =
-        event.details?.match(/^Replaced by (.+)$/)?.[1] ?? null;
+        event.details?.match(/^Replaced by ([^,]+)/)?.[1]?.trim() ?? null;
+      // An exchange for another product changes the invoice; a plain swap doesn't.
+      const invoiceChange =
+        event.amount?.toString() ??
+        event.details?.match(/invoice ([+-]?\d+(?:\.\d+)?)$/)?.[1] ??
+        null;
       return {
         id: event.id,
         date: event.eventDate,
@@ -1973,6 +2033,7 @@ export class ProductUnitsService {
               serialNumber: linked.serialNumber,
               status: linked.status,
               warrantyExpiresAt: linked.warrantyExpiresAt,
+              product: linked.product,
             }
           : fromDetails
             ? {
@@ -1980,8 +2041,11 @@ export class ProductUnitsService {
                 serialNumber: fromDetails,
                 status: null,
                 warrantyExpiresAt: null,
+                product: null,
               }
             : null,
+        /** Exchange for another product: how much the invoice changed (null for a plain swap). */
+        invoiceChange,
         order: event.documentId
           ? (orderById.get(event.documentId) ?? null)
           : null,

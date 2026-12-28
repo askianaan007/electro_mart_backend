@@ -168,6 +168,14 @@ export class UpdateUnitDto {
   warrantyExpiresAt?: string | null;
 
   @ApiPropertyOptional({
+    description:
+      'The day the customer sold this unit on. The warranty starts that day and ends after the product warranty period. Not with warrantyStartsAt / warrantyExpiresAt.',
+  })
+  @IsOptional()
+  @IsDateString()
+  customerSoldAt?: string;
+
+  @ApiPropertyOptional({
     description: 'Required when correcting the serial or editing warranty',
   })
   @IsOptional()
