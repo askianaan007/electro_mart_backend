@@ -100,6 +100,13 @@ export class PurchaseReturnsService {
         productId: true,
         serialNumber: true,
         condition: true,
+        // The latest fault noted on the unit (e.g. at a warranty claim), for the return note.
+        events: {
+          where: { faultNote: { not: null } },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 1,
+          select: { faultNote: true },
+        },
       },
       orderBy: { serialKey: 'asc' },
     },
