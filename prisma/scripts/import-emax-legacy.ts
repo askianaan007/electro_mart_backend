@@ -7,7 +7,14 @@
  *   npx ts-node -r tsconfig-paths/register prisma/scripts/import-emax-legacy.ts            (dry run, no writes)
  *   npx ts-node -r tsconfig-paths/register prisma/scripts/import-emax-legacy.ts --commit    (writes for real)
  */
-import { PrismaClient, ChequeStatus, InventoryLogType, PaymentMode, PaymentStatus, Prisma } from '@prisma/client';
+import {
+  PrismaClient,
+  ChequeStatus,
+  InventoryLogType,
+  PaymentMode,
+  PaymentStatus,
+  Prisma,
+} from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -23,11 +30,20 @@ type RawData = {
   purchases: [string, string | null, string, number, number, number][];
   sales: [string, string, string | null, string, number, number, number][];
   collections: [number, string, string, number, string | null, string | null][];
-  supplierPayments: [string, string | null, number | null, number, string | null][];
+  supplierPayments: [
+    string,
+    string | null,
+    number | null,
+    number,
+    string | null,
+  ][];
 };
 
 const raw: RawData = JSON.parse(
-  fs.readFileSync(path.join(__dirname, 'data', 'emax-legacy-data.json'), 'utf-8'),
+  fs.readFileSync(
+    path.join(__dirname, 'data', 'emax-legacy-data.json'),
+    'utf-8',
+  ),
 );
 
 const DEALER_CANON: Record<string, string> = {
@@ -60,7 +76,10 @@ function slugify(name: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
-const PRODUCTS: Record<string, { name: string; costPrice: number; price: number }> = {
+const PRODUCTS: Record<
+  string,
+  { name: string; costPrice: number; price: number }
+> = {
   '32LED': { name: '32" LED TV', costPrice: 27500, price: 32900 },
   '50LED': { name: '50" LED TV', costPrice: 108000, price: 129000 },
   '32SMART': { name: '32" QLED TV', costPrice: 33500, price: 39750 },
@@ -111,7 +130,10 @@ let autoInvoiceSeq = 0;
 const purchaseEvents: PurchaseEvent[] = [];
 const adjustmentEvents: AdjustmentEvent[] = [];
 for (const [date, invRefRaw, code, qty, unitCost, total] of raw.purchases) {
-  const isReturn = String(invRefRaw ?? '').toUpperCase().startsWith('RTN') || qty < 0;
+  const isReturn =
+    String(invRefRaw ?? '')
+      .toUpperCase()
+      .startsWith('RTN') || qty < 0;
   if (isReturn) {
     adjustmentEvents.push({
       kind: 'ADJUSTMENT',
@@ -124,7 +146,15 @@ for (const [date, invRefRaw, code, qty, unitCost, total] of raw.purchases) {
   } else {
     autoInvoiceSeq += 1;
     const invRef = invRefRaw ?? `LEGACY-${date}-${autoInvoiceSeq}`;
-    purchaseEvents.push({ kind: 'PURCHASE', date, invRef, code, qty, unitCost, total });
+    purchaseEvents.push({
+      kind: 'PURCHASE',
+      date,
+      invRef,
+      code,
+      qty,
+      unitCost,
+      total,
+    });
   }
 }
 
@@ -140,20 +170,24 @@ type SaleRow = {
   price: number;
   total: number;
 };
-const saleRows: SaleRow[] = raw.sales.map(([date, code, invRef, customerRaw, qty, price, total]) => ({
-  date,
-  code,
-  invRef: invRef ? invRef.trim() : null,
-  customer: canonDealer(customerRaw),
-  qty,
-  price,
-  total,
-}));
+const saleRows: SaleRow[] = raw.sales.map(
+  ([date, code, invRef, customerRaw, qty, price, total]) => ({
+    date,
+    code,
+    invRef: invRef ? invRef.trim() : null,
+    customer: canonDealer(customerRaw),
+    qty,
+    price,
+    total,
+  }),
+);
 
 // The one documented exception: a standalone return (no invoice ref, negative
 // qty) three months after the original sale — not foldable into any single
 // invoice. Modeled as a pure stock adjustment, not an order.
-const standaloneReturns = saleRows.filter((r) => r.invRef === null && r.qty < 0);
+const standaloneReturns = saleRows.filter(
+  (r) => r.invRef === null && r.qty < 0,
+);
 for (const r of standaloneReturns) {
   adjustmentEvents.push({
     kind: 'ADJUSTMENT',
@@ -164,7 +198,9 @@ for (const r of standaloneReturns) {
     reference: `Return - ${r.customer} (no invoice ref, ${r.date})`,
   });
 }
-const orderableSaleRows = saleRows.filter((r) => !(r.invRef === null && r.qty < 0));
+const orderableSaleRows = saleRows.filter(
+  (r) => !(r.invRef === null && r.qty < 0),
+);
 
 type OrderGroup = {
   key: string;
@@ -182,17 +218,27 @@ for (const r of orderableSaleRows) {
     : `${r.customer}|__standalone__${(standaloneCounter += 1)}__${r.date}`;
   let group = groupIndex.get(key);
   if (!group) {
-    group = { key, date: r.date, customer: r.customer, invRef: r.invRef, items: new Map() };
+    group = {
+      key,
+      date: r.date,
+      customer: r.customer,
+      invRef: r.invRef,
+      items: new Map(),
+    };
     groupIndex.set(key, group);
     orderGroups.push(group);
-  } 
+  }
   const existing = group.items.get(r.code);
   if (existing) {
     existing.qty += r.qty;
     existing.sheetTotal += r.total;
     existing.price = r.price;
   } else {
-    group.items.set(r.code, { qty: r.qty, price: r.price, sheetTotal: r.total });
+    group.items.set(r.code, {
+      qty: r.qty,
+      price: r.price,
+      sheetTotal: r.total,
+    });
   }
 }
 orderGroups.sort((a, b) => a.date.localeCompare(b.date));
@@ -209,20 +255,36 @@ function orderTotals(g: OrderGroup) {
 // Payment matching — resolved against a "virtual ledger" so it can be
 // validated in dry-run mode too, before anything is written to the DB.
 // ---------------------------------------------------------------------------
-type LedgerEntry = { key: string; grandTotal: number; dealerName: string; date: string; paidSoFar: number };
+type LedgerEntry = {
+  key: string;
+  grandTotal: number;
+  dealerName: string;
+  date: string;
+  paidSoFar: number;
+};
 
 function buildVirtualLedger(): Map<string, LedgerEntry> {
   const ledger = new Map<string, LedgerEntry>();
   for (const g of orderGroups) {
     const { totalAmount } = orderTotals(g);
-    ledger.set(g.key, { key: g.key, grandTotal: totalAmount, dealerName: g.customer, date: g.date, paidSoFar: 0 });
+    ledger.set(g.key, {
+      key: g.key,
+      grandTotal: totalAmount,
+      dealerName: g.customer,
+      date: g.date,
+      paidSoFar: 0,
+    });
   }
   return ledger;
 }
 
 // Order group keys are `${customer}|${invRef}|${date}` (or a __standalone__
 // variant). This finds all keys for a dealer whose invRef segment matches.
-function keysByInvRef(invoicesByDealer: Map<string, string[]>, customer: string, invRef: string): string[] {
+function keysByInvRef(
+  invoicesByDealer: Map<string, string[]>,
+  customer: string,
+  invRef: string,
+): string[] {
   return (invoicesByDealer.get(customer) ?? []).filter((k) => {
     const parts = k.split('|');
     return parts.length === 3 && parts[1] === invRef;
@@ -241,7 +303,9 @@ function resolveRefKeys(
       .replace(/^#?[A-Za-z]+\//, '')
       .split('&')
       .map((s) => s.trim());
-    return nums.flatMap((n) => keysByInvRef(invoicesByDealer, customer, `#${base}/${n}`));
+    return nums.flatMap((n) =>
+      keysByInvRef(invoicesByDealer, customer, `#${base}/${n}`),
+    );
   }
   const suffixMatch = ref.match(/^(.*)\.(\d+)$/);
   if (suffixMatch) {
@@ -255,7 +319,13 @@ function resolveRefKeys(
   return keysByInvRef(invoicesByDealer, customer, ref);
 }
 
-type PaymentAssignment = { sno: number; date: string; customer: string; key: string; amount: number };
+type PaymentAssignment = {
+  sno: number;
+  date: string;
+  customer: string;
+  key: string;
+  amount: number;
+};
 
 function simulatePayments(ledger: Map<string, LedgerEntry>): {
   assignments: PaymentAssignment[];
@@ -281,7 +351,14 @@ function simulatePayments(ledger: Map<string, LedgerEntry>): {
   const assignments: PaymentAssignment[] = [];
   const warnings: string[] = [];
 
-  for (const [sno, date, customerRaw, amount, refRaw, _status] of sortedCollections) {
+  for (const [
+    sno,
+    date,
+    customerRaw,
+    amount,
+    refRaw,
+    _status,
+  ] of sortedCollections) {
     const customer = canonDealer(customerRaw);
     let targetKeys: string[];
     let amounts: number[];
@@ -315,7 +392,9 @@ function simulatePayments(ledger: Map<string, LedgerEntry>): {
     }
 
     if (targetKeys.length === 0) {
-      warnings.push(`sno=${sno} ${customer} ref=${refRaw ?? '(none)'} amount=${amount} -> NO MATCHING INVOICE`);
+      warnings.push(
+        `sno=${sno} ${customer} ref=${refRaw ?? '(none)'} amount=${amount} -> NO MATCHING INVOICE`,
+      );
       continue;
     }
 
@@ -331,7 +410,9 @@ function simulatePayments(ledger: Map<string, LedgerEntry>): {
       const inv = ledger.get(key);
       const payAmount = amounts[i] ?? 0;
       if (!inv) {
-        warnings.push(`sno=${sno} ${customer} ref=${refRaw ?? '(none)'} amount=${amount} -> UNRESOLVED (key=${key})`);
+        warnings.push(
+          `sno=${sno} ${customer} ref=${refRaw ?? '(none)'} amount=${amount} -> UNRESOLVED (key=${key})`,
+        );
         continue;
       }
       // Zero here just means this matched invoice didn't need any of the
@@ -351,24 +432,40 @@ function simulatePayments(ledger: Map<string, LedgerEntry>): {
 // Dry-run summary (always runs; this is the preflight validation)
 // ---------------------------------------------------------------------------
 const previewLedger = buildVirtualLedger();
-const { assignments: paymentAssignments, warnings: paymentWarnings } = simulatePayments(previewLedger);
+const { assignments: paymentAssignments, warnings: paymentWarnings } =
+  simulatePayments(previewLedger);
 
-console.log(`Mode: ${COMMIT ? 'COMMIT (writing to DB)' : 'DRY RUN (no writes)'}`);
+console.log(
+  `Mode: ${COMMIT ? 'COMMIT (writing to DB)' : 'DRY RUN (no writes)'}`,
+);
 console.log(`Dealers: ${new Set(orderGroups.map((g) => g.customer)).size}`);
 console.log(`Products: ${Object.keys(PRODUCTS).length}`);
 console.log(`Real purchases: ${purchaseEvents.length}`);
 console.log(`Purchase/sale adjustments (returns): ${adjustmentEvents.length}`);
 console.log(`Orders: ${orderGroups.length}`);
-console.log(`Dealer payment rows: ${raw.collections.length} -> ${paymentAssignments.length} assigned`);
+console.log(
+  `Dealer payment rows: ${raw.collections.length} -> ${paymentAssignments.length} assigned`,
+);
 console.log(`Supplier payment rows: ${raw.supplierPayments.length}`);
-const orderTotal = orderGroups.reduce((sum, g) => sum + orderTotals(g).totalAmount, 0);
+const orderTotal = orderGroups.reduce(
+  (sum, g) => sum + orderTotals(g).totalAmount,
+  0,
+);
 console.log(`Sum of order net totals: ${orderTotal.toFixed(2)}`);
-console.log(`Sum of dealer payments (sheet): ${raw.collections.reduce((s, c) => s + c[3], 0)}`);
-console.log(`Sum of dealer payments (assigned): ${paymentAssignments.reduce((s, a) => s + a.amount, 0).toFixed(2)}`);
-console.log(`Sum of supplier payments: ${raw.supplierPayments.reduce((s, p) => s + p[3], 0)}`);
+console.log(
+  `Sum of dealer payments (sheet): ${raw.collections.reduce((s, c) => s + c[3], 0)}`,
+);
+console.log(
+  `Sum of dealer payments (assigned): ${paymentAssignments.reduce((s, a) => s + a.amount, 0).toFixed(2)}`,
+);
+console.log(
+  `Sum of supplier payments: ${raw.supplierPayments.reduce((s, p) => s + p[3], 0)}`,
+);
 
 if (paymentWarnings.length) {
-  console.log(`\n${paymentWarnings.length} payment(s) could not be resolved to an invoice:`);
+  console.log(
+    `\n${paymentWarnings.length} payment(s) could not be resolved to an invoice:`,
+  );
   for (const w of paymentWarnings) console.log(`  ! ${w}`);
 } else {
   console.log('\nAll dealer payments resolved cleanly to an invoice.');
@@ -381,7 +478,9 @@ if (!COMMIT) {
 }
 
 if (paymentWarnings.length) {
-  console.error('\nRefusing to commit: unresolved payments found (see warnings above). Fix the mapping first.');
+  console.error(
+    '\nRefusing to commit: unresolved payments found (see warnings above). Fix the mapping first.',
+  );
   void prisma.$disconnect();
   process.exit(1);
 }
@@ -390,7 +489,9 @@ if (paymentWarnings.length) {
 // Commit phase
 // ---------------------------------------------------------------------------
 async function main() {
-  const admin = await prisma.admin.findUniqueOrThrow({ where: { email: ADMIN_EMAIL } });
+  const admin = await prisma.admin.findUniqueOrThrow({
+    where: { email: ADMIN_EMAIL },
+  });
 
   const supplier = await prisma.supplier.create({ data: { name: 'E-MAX' } });
 
@@ -409,8 +510,15 @@ async function main() {
     productByCode.set(code, { id: product.id });
   }
 
-  const dealerCredentials: { dealer: string; username: string; password: string }[] = [];
-  const dealerByName = new Map<string, { id: string; outstandingBalance: Prisma.Decimal }>();
+  const dealerCredentials: {
+    dealer: string;
+    username: string;
+    password: string;
+  }[] = [];
+  const dealerByName = new Map<
+    string,
+    { id: string; outstandingBalance: Prisma.Decimal }
+  >();
   for (const name of new Set(orderGroups.map((g) => g.customer))) {
     const username = slugify(name);
     const tempPassword = generateTempPassword();
@@ -426,7 +534,10 @@ async function main() {
         outstandingBalance: 0,
       },
     });
-    dealerByName.set(name, { id: dealer.id, outstandingBalance: dealer.outstandingBalance });
+    dealerByName.set(name, {
+      id: dealer.id,
+      outstandingBalance: dealer.outstandingBalance,
+    });
     dealerCredentials.push({ dealer: name, username, password: tempPassword });
   }
 
@@ -436,9 +547,21 @@ async function main() {
     | { kind: 'ADJUSTMENT'; date: string; data: AdjustmentEvent }
     | { kind: 'ORDER'; date: string; data: OrderGroup };
   const stockEvents: StockEvent[] = [
-    ...purchaseEvents.map((p) => ({ kind: 'PURCHASE' as const, date: p.date, data: p })),
-    ...adjustmentEvents.map((a) => ({ kind: 'ADJUSTMENT' as const, date: a.date, data: a })),
-    ...orderGroups.map((o) => ({ kind: 'ORDER' as const, date: o.date, data: o })),
+    ...purchaseEvents.map((p) => ({
+      kind: 'PURCHASE' as const,
+      date: p.date,
+      data: p,
+    })),
+    ...adjustmentEvents.map((a) => ({
+      kind: 'ADJUSTMENT' as const,
+      date: a.date,
+      data: a,
+    })),
+    ...orderGroups.map((o) => ({
+      kind: 'ORDER' as const,
+      date: o.date,
+      data: o,
+    })),
   ].sort((a, b) => a.date.localeCompare(b.date));
 
   // maps an order group's key -> the real invoice id created for it
@@ -460,7 +583,14 @@ async function main() {
             totalValue: p.total,
             adminId: admin.id,
             items: {
-              create: [{ productId: product.id, quantity: p.qty, unitCost: p.unitCost, lineTotal: p.total }],
+              create: [
+                {
+                  productId: product.id,
+                  quantity: p.qty,
+                  unitCost: p.unitCost,
+                  lineTotal: p.total,
+                },
+              ],
             },
           },
         });
@@ -514,7 +644,12 @@ async function main() {
     const items = [...g.items.entries()].map(([code, item]) => {
       const product = productByCode.get(code);
       if (!product) throw new Error(`Unknown product code ${code}`);
-      return { productId: product.id, quantity: item.qty, unitPrice: item.price, sheetTotal: item.sheetTotal };
+      return {
+        productId: product.id,
+        quantity: item.qty,
+        unitPrice: item.price,
+        sheetTotal: item.sheetTotal,
+      };
     });
     const { subtotal, totalAmount, discount } = orderTotals(g);
     // Same proportional-by-lineTotal-share allocation the app uses when an
@@ -545,7 +680,10 @@ async function main() {
               const lineTotal = i.quantity * i.unitPrice;
               const allocatedDiscount = round2(lineTotal * discountRatio);
               const netLineTotal = lineTotal - allocatedDiscount;
-              const netUnitPrice = i.quantity > 0 ? round2(netLineTotal / i.quantity) : netLineTotal;
+              const netUnitPrice =
+                i.quantity > 0
+                  ? round2(netLineTotal / i.quantity)
+                  : netLineTotal;
               return {
                 productId: i.productId,
                 quantity: i.quantity,
@@ -604,7 +742,8 @@ async function main() {
 
     invoiceIdByKey.set(g.key, result.invoiceId);
     const dealerRow = dealerByName.get(g.customer)!;
-    dealerRow.outstandingBalance = dealerRow.outstandingBalance.add(totalAmount);
+    dealerRow.outstandingBalance =
+      dealerRow.outstandingBalance.add(totalAmount);
   }
 
   // ---- Phase B: dealer payments — reuse the exact assignments already
@@ -612,7 +751,10 @@ async function main() {
   for (const a of paymentAssignments) {
     const invoiceId = invoiceIdByKey.get(a.key);
     const dealerRow = dealerByName.get(a.customer);
-    if (!invoiceId || !dealerRow) throw new Error(`Missing invoice/dealer for assignment ${JSON.stringify(a)}`);
+    if (!invoiceId || !dealerRow)
+      throw new Error(
+        `Missing invoice/dealer for assignment ${JSON.stringify(a)}`,
+      );
 
     await prisma.$transaction(async (tx) => {
       await tx.payment.create({
@@ -625,18 +767,33 @@ async function main() {
         },
       });
 
-      const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoiceId }, include: { payments: true } });
-      const totalPaid = invoice.payments.reduce((s, p) => s.add(p.amount), new Prisma.Decimal(0));
+      const invoice = await tx.invoice.findUniqueOrThrow({
+        where: { id: invoiceId },
+        include: { payments: true },
+      });
+      const totalPaid = invoice.payments.reduce(
+        (s, p) => s.add(p.amount),
+        new Prisma.Decimal(0),
+      );
       const paymentStatus = totalPaid.greaterThanOrEqualTo(invoice.grandTotal)
         ? PaymentStatus.PAID
         : totalPaid.greaterThan(0)
           ? PaymentStatus.PARTIAL
           : PaymentStatus.PENDING;
-      await tx.invoice.update({ where: { id: invoiceId }, data: { paymentStatus } });
+      await tx.invoice.update({
+        where: { id: invoiceId },
+        data: { paymentStatus },
+      });
 
-      const newOutstanding = Prisma.Decimal.max(0, dealerRow.outstandingBalance.sub(a.amount));
+      const newOutstanding = Prisma.Decimal.max(
+        0,
+        dealerRow.outstandingBalance.sub(a.amount),
+      );
       dealerRow.outstandingBalance = newOutstanding;
-      await tx.dealer.update({ where: { id: dealerRow.id }, data: { outstandingBalance: newOutstanding } });
+      await tx.dealer.update({
+        where: { id: dealerRow.id },
+        data: { outstandingBalance: newOutstanding },
+      });
     }, TRANSACTION_OPTIONS);
   }
 
@@ -673,9 +830,13 @@ async function main() {
 
   // ---- Final report ----
   console.log('\n=== Import complete ===');
-  console.log('\nDealer credentials (share securely, dealers should reset on first login):');
+  console.log(
+    '\nDealer credentials (share securely, dealers should reset on first login):',
+  );
   for (const c of dealerCredentials) {
-    console.log(`  ${c.dealer.padEnd(24)} username=${c.username.padEnd(24)} password=${c.password}`);
+    console.log(
+      `  ${c.dealer.padEnd(24)} username=${c.username.padEnd(24)} password=${c.password}`,
+    );
   }
 
   console.log('\nFinal dealer outstanding balances:');
@@ -683,7 +844,9 @@ async function main() {
     console.log(`  ${name.padEnd(24)} ${d.outstandingBalance.toString()}`);
   }
 
-  const finalStock = await prisma.product.findMany({ select: { productCode: true, currentStock: true } });
+  const finalStock = await prisma.product.findMany({
+    select: { productCode: true, currentStock: true },
+  });
   console.log('\nFinal stock:', finalStock);
 }
 
