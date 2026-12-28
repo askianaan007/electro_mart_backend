@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import {
   InventoryLogType,
+  ProductUnitEventType,
   Prisma,
   ProductUnitSource,
   ProductUnitStatus,
@@ -100,12 +101,26 @@ export class PurchaseReturnsService {
         productId: true,
         serialNumber: true,
         condition: true,
-        // The latest fault noted on the unit (e.g. at a warranty claim), for the return note.
+        // The latest fault noted on the unit, for the return note: a warranty
+        // claim's fault note, or the note written when it was marked
+        // defective (kept as the event's reason). A later Mark good clears it.
         events: {
-          where: { faultNote: { not: null } },
+          where: {
+            OR: [
+              { faultNote: { not: null } },
+              {
+                type: {
+                  in: [
+                    ProductUnitEventType.MARKED_DEFECTIVE,
+                    ProductUnitEventType.MARKED_GOOD,
+                  ],
+                },
+              },
+            ],
+          },
           orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
           take: 1,
-          select: { faultNote: true },
+          select: { faultNote: true, reason: true, type: true },
         },
       },
       orderBy: { serialKey: 'asc' },
