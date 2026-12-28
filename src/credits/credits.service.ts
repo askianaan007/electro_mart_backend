@@ -323,23 +323,49 @@ export class CreditsService {
     // chips stay put while one is picked.
     const { categoryId: _ignored, ...scope } = where;
     void _ignored;
-    const [data, total, byCategory] = await this.prisma.$transaction([
-      this.prisma.supplierPayment.findMany({
+    // Totals over every page of the filtered list; a bounced cheque paid nothing, so it is counted apart.
+    const bouncedOnly: Prisma.SupplierPaymentWhereInput = {
+      AND: [where, { chequeStatus: ChequeStatus.RETURNED }],
+    };
+    const paidOnly: Prisma.SupplierPaymentWhereInput = {
+      AND: [
         where,
-        orderBy,
-        skip: (page - 1) * limit,
-        take: limit,
-        include: { category: { select: { id: true, name: true } } },
-      }),
-      this.prisma.supplierPayment.count({ where }),
-      this.prisma.supplierPayment.groupBy({
-        by: ['categoryId'],
-        where: scope,
-        orderBy: { categoryId: 'asc' },
-        _count: { _all: true },
-        _sum: { amount: true },
-      }),
-    ]);
+        {
+          OR: [
+            { chequeStatus: null },
+            { chequeStatus: { not: ChequeStatus.RETURNED } },
+          ],
+        },
+      ],
+    };
+    const [data, total, byCategory, paidSum, bouncedSum] =
+      await this.prisma.$transaction([
+        this.prisma.supplierPayment.findMany({
+          where,
+          orderBy,
+          skip: (page - 1) * limit,
+          take: limit,
+          include: { category: { select: { id: true, name: true } } },
+        }),
+        this.prisma.supplierPayment.count({ where }),
+        this.prisma.supplierPayment.groupBy({
+          by: ['categoryId'],
+          where: scope,
+          orderBy: { categoryId: 'asc' },
+          _count: { _all: true },
+          _sum: { amount: true },
+        }),
+        this.prisma.supplierPayment.aggregate({
+          where: paidOnly,
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+        this.prisma.supplierPayment.aggregate({
+          where: bouncedOnly,
+          _sum: { amount: true },
+          _count: { _all: true },
+        }),
+      ]);
 
     return {
       ...paginate(data, total, page, limit),
@@ -348,6 +374,13 @@ export class CreditsService {
         count: typeof row._count === 'object' ? (row._count._all ?? 0) : 0,
         amount: row._sum?.amount ?? new Prisma.Decimal(0),
       })),
+      /** The payments matching the filters, all pages: paid total without bounced cheques, and the bounced ones. */
+      filteredTotals: {
+        count: paidSum._count._all,
+        amount: paidSum._sum.amount ?? new Prisma.Decimal(0),
+        bouncedCount: bouncedSum._count._all,
+        bouncedAmount: bouncedSum._sum.amount ?? new Prisma.Decimal(0),
+      },
     };
   }
 
