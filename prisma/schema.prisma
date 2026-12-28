@@ -347,6 +347,12 @@ model Purchase {
   @@index([purchaseDate])
 }
 
+enum PurchaseReturnSettlement {
+  PENDING
+  CREDIT
+  REPLACEMENT
+}
+
 model PurchaseReturn {
   id             String                      @id @default(uuid())
   returnNumber   String                      @unique
@@ -361,6 +367,10 @@ model PurchaseReturn {
   // The return created by cancelling its purchase. Only reinstating that
   // purchase removes it; it can't be edited or deleted on its own.
   isCancellation Boolean                     @default(false)
+  // How the supplier settles it: CREDIT takes the value off what is owed;
+  // REPLACEMENT means goods are expected back (any product or price), and
+  // each replacement received adds its value back to what is owed.
+  settlement     PurchaseReturnSettlement    @default(CREDIT)
   items          PurchaseReturnItem[]
   replacements   PurchaseReturnReplacement[]
   units          ProductUnit[]

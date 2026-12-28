@@ -4,6 +4,7 @@ import {
   ArrayMinSize,
   IsArray,
   IsDateString,
+  IsEnum,
   IsInt,
   IsNotEmpty,
   IsNumber,
@@ -13,6 +14,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { PurchaseReturnSettlement } from '@prisma/client';
 import { SerialList } from '../../product-units/dto/product-units.dto';
 
 export class PurchaseReturnItemDto {
@@ -71,6 +73,15 @@ export class CreatePurchaseReturnDto {
   @ApiProperty()
   @IsDateString()
   returnDate: string;
+
+  @ApiPropertyOptional({
+    enum: PurchaseReturnSettlement,
+    description:
+      'PENDING (default): the supplier decides later. CREDIT: the value stays off what is owed. REPLACEMENT: the supplier sends goods back instead.',
+  })
+  @IsOptional()
+  @IsEnum(PurchaseReturnSettlement)
+  settlement?: PurchaseReturnSettlement;
 
   @ApiProperty({ type: [PurchaseReturnItemDto] })
   @IsArray()

@@ -554,7 +554,14 @@ export class ProductUnitsService {
               dealer: { select: { businessName: true } },
             },
           },
-          purchase: { select: { id: true, invoiceNumber: true } },
+          purchase: {
+            select: {
+              id: true,
+              invoiceNumber: true,
+              // Which supplier it came from, e.g. to send a defective one back.
+              supplier: { select: { id: true, name: true } },
+            },
+          },
         },
         orderBy: { createdAt: 'desc' },
         skip: (page - 1) * limit,

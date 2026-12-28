@@ -17,6 +17,10 @@ import { CreatePurchaseReturnDto } from './dto/create-purchase-return.dto';
 import { UpdatePurchaseReturnDto } from './dto/update-purchase-return.dto';
 import { QueryPurchaseReturnsDto } from './dto/query-purchase-returns.dto';
 import { LinkPurchaseReturnDto } from './dto/link-purchase-return.dto';
+import { PurchasePricesQueryDto } from './dto/purchase-prices.dto';
+import { SetReturnDateDto } from './dto/set-return-date.dto';
+import { SetSettlementDto } from './dto/set-settlement.dto';
+import { ReceiveReplacementDto } from './dto/receive-replacement.dto';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { Roles } from '../common/decorators/roles.decorator';
@@ -40,6 +44,18 @@ export class PurchaseReturnsController {
     @CurrentUser('sub') adminId: string,
   ) {
     return this.purchaseReturnsService.create(dto, adminId);
+  }
+
+  @Get('purchase-prices')
+  @ApiOperation({
+    summary:
+      'What Electro Mart paid per unit: the last bill from the supplier, else any supplier, else the product cost',
+  })
+  purchasePrices(@Query() query: PurchasePricesQueryDto) {
+    return this.purchaseReturnsService.purchasePrices(
+      query.productIds,
+      query.supplierId,
+    );
   }
 
   @Get()
@@ -70,6 +86,53 @@ export class PurchaseReturnsController {
     @CurrentUser('sub') adminId: string,
   ) {
     return this.purchaseReturnsService.update(id, dto, adminId);
+  }
+
+  @Patch(':id/date')
+  @ApiOperation({
+    summary:
+      'Correct the date of a return at any time; stock, serials and amounts stay as they are',
+  })
+  setReturnDate(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetReturnDateDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.purchaseReturnsService.setReturnDate(
+      id,
+      dto.returnDate,
+      adminId,
+    );
+  }
+
+  @Patch(':id/settlement')
+  @ApiOperation({
+    summary:
+      "The supplier's answer for a return: CREDIT, or back to PENDING (replacement is set by recording the goods)",
+  })
+  setSettlement(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: SetSettlementDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.purchaseReturnsService.setSettlement(
+      id,
+      dto.settlement,
+      adminId,
+    );
+  }
+
+  @Post(':id/replacements')
+  @ApiOperation({
+    summary:
+      'Record replacement goods the supplier sent for a return (any product and price); adds stock and adds the value back to what is owed',
+  })
+  receiveReplacement(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReceiveReplacementDto,
+    @CurrentUser('sub') adminId: string,
+  ) {
+    return this.purchaseReturnsService.receiveReplacement(id, dto, adminId);
   }
 
   @Patch(':id/link')

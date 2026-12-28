@@ -3,7 +3,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InventoryLogType, Prisma } from '@prisma/client';
+import {
+  InventoryLogType,
+  Prisma,
+  ProductUnitSource,
+  ProductUnitStatus,
+  PurchaseReturnSettlement,
+} from '@prisma/client';
+import { ReceiveReplacementDto } from './dto/receive-replacement.dto';
 import { PrismaService } from '../prisma/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
@@ -96,6 +103,13 @@ export class PurchaseReturnsService {
       },
       orderBy: { serialKey: 'asc' },
     },
+    replacements: {
+      include: {
+        items: { include: { product: { select: { id: true, name: true } } } },
+        units: { select: { id: true, productId: true, serialNumber: true } },
+      },
+      orderBy: { receivedDate: 'asc' },
+    },
   } satisfies Prisma.PurchaseReturnInclude;
 
   async create(dto: CreatePurchaseReturnDto, adminId: string) {
@@ -155,7 +169,10 @@ export class PurchaseReturnsService {
   async insertAgainstPurchase(
     tx: TransactionClient,
     purchase: Awaited<ReturnType<PurchaseReturnsService['lockPurchase']>>,
-    dto: Pick<CreatePurchaseReturnDto, 'reason' | 'returnDate' | 'items'>,
+    dto: Pick<
+      CreatePurchaseReturnDto,
+      'reason' | 'returnDate' | 'items' | 'settlement'
+    >,
     adminId: string,
     isCancellation = false,
   ) {
@@ -176,6 +193,9 @@ export class PurchaseReturnsService {
         totalAmount,
         returnDate: new Date(dto.returnDate),
         isCancellation,
+        settlement: isCancellation
+          ? PurchaseReturnSettlement.CREDIT
+          : (dto.settlement ?? PurchaseReturnSettlement.PENDING),
         items: { create: itemsData },
       },
       include: this.include,
@@ -276,6 +296,7 @@ export class PurchaseReturnsService {
           reason: dto.reason,
           totalAmount,
           returnDate: new Date(dto.returnDate),
+          settlement: dto.settlement ?? PurchaseReturnSettlement.PENDING,
           items: { create: itemsData },
         },
         include: this.include,
@@ -406,6 +427,53 @@ export class PurchaseReturnsService {
     return { itemsData, totalAmount };
   }
 
+  /**
+   * The purchase price to credit a returned unit at (never a selling price):
+   * the unit cost on the latest bill from this supplier, else the latest
+   * bill from anyone, else the product's cost price. Read only.
+   */
+  async purchasePrices(productIds: string[], supplierId?: string) {
+    const ids = [...new Set(productIds)];
+    const [products, lines] = await Promise.all([
+      this.prisma.product.findMany({
+        where: { id: { in: ids } },
+        select: { id: true, costPrice: true },
+      }),
+      this.prisma.purchaseItem.findMany({
+        where: { productId: { in: ids } },
+        select: {
+          productId: true,
+          unitCost: true,
+          purchase: {
+            select: {
+              supplierId: true,
+              invoiceNumber: true,
+              purchaseDate: true,
+            },
+          },
+        },
+        orderBy: [{ purchase: { purchaseDate: 'desc' } }, { id: 'desc' }],
+      }),
+    ]);
+    return products.map((product) => {
+      const own = lines.filter((l) => l.productId === product.id);
+      const line =
+        (supplierId && own.find((l) => l.purchase.supplierId === supplierId)) ||
+        own[0];
+      return {
+        productId: product.id,
+        unitCost: line?.unitCost ?? product.costPrice,
+        source: line
+          ? supplierId && line.purchase.supplierId === supplierId
+            ? ('SUPPLIER_BILL' as const)
+            : ('OTHER_BILL' as const)
+          : ('PRODUCT_COST' as const),
+        invoiceNumber: line?.purchase.invoiceNumber ?? null,
+        purchaseDate: line?.purchase.purchaseDate ?? null,
+      };
+    });
+  }
+
   async findAll(query: QueryPurchaseReturnsDto) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -495,10 +563,15 @@ export class PurchaseReturnsService {
   async update(id: string, dto: UpdatePurchaseReturnDto, adminId: string) {
     const purchaseReturn = await this.prisma.purchaseReturn.findUnique({
       where: { id },
-      include: { items: true, purchase: { include: { items: true } } },
+      include: {
+        items: true,
+        purchase: { include: { items: true } },
+        _count: { select: { replacements: true } },
+      },
     });
     if (!purchaseReturn)
       throw new NotFoundException('Purchase return not found');
+    this.assertNoReplacements(purchaseReturn._count.replacements);
     this.assertEditable(purchaseReturn);
     this.assertNotCancellation(purchaseReturn);
 
@@ -593,17 +666,310 @@ export class PurchaseReturnsService {
    * to the supplier, and realigns the PRTN counter if this was the most
    * recently issued return. Only allowed within 1 day of being recorded.
    */
+  private assertNoReplacements(count: number) {
+    if (count > 0) {
+      throw new BadRequestException(
+        'The supplier already sent replacement goods for this return, so it can no longer be changed',
+      );
+    }
+  }
+
+  /**
+   * Replacement goods the supplier sent for a return. They may be other
+   * products at other prices: each line goes into stock (serials
+   * registered as replacements, linked to a returned unit of the same
+   * product when there is one), and the value received is added back to
+   * what Electro Mart owes, since the return had taken its value off.
+   */
+  async receiveReplacement(
+    id: string,
+    dto: ReceiveReplacementDto,
+    adminId: string,
+  ) {
+    const done = await this.prisma.purchaseReturnReplacement.findUnique({
+      where: { idempotencyKey: dto.idempotencyKey },
+    });
+    if (done) {
+      if (done.purchaseReturnId !== id) {
+        throw new BadRequestException(
+          'That request key was used for another return',
+        );
+      }
+      return this.findOne(id);
+    }
+    const lines = dto.items.map((line) => ({
+      ...line,
+      serials: normalizeSerialList(line.serials ?? []),
+    }));
+    for (const line of lines) {
+      if (line.serials.length > line.quantity) {
+        throw new BadRequestException(
+          `More serials than units for one product (${line.serials.length} for ${line.quantity})`,
+        );
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "PurchaseReturn" WHERE id = ${id} FOR UPDATE`;
+      const ret = await tx.purchaseReturn.findUnique({
+        where: { id },
+        include: {
+          supplier: { select: { id: true, name: true } },
+          items: true,
+          units: {
+            where: {
+              status: ProductUnitStatus.RETURNED_TO_SUPPLIER,
+              replacedBy: null,
+            },
+            select: { id: true, productId: true },
+            orderBy: { serialKey: 'asc' },
+          },
+        },
+      });
+      if (!ret) throw new NotFoundException('Purchase return not found');
+      if (ret.isCancellation) {
+        throw new BadRequestException(
+          'This return came from cancelling a purchase; there is nothing to replace',
+        );
+      }
+      if (ret.settlement === PurchaseReturnSettlement.CREDIT) {
+        throw new BadRequestException(
+          'The supplier settled this return by credit. Set it back to waiting first',
+        );
+      }
+      await tx.purchaseReturn.update({
+        where: { id },
+        data: { settlement: PurchaseReturnSettlement.REPLACEMENT },
+      });
+      const products = await tx.product.findMany({
+        where: { id: { in: lines.map((l) => l.productId) } },
+        select: { id: true, name: true },
+      });
+      const nameOf = new Map(products.map((p) => [p.id, p.name]));
+      for (const line of lines) {
+        if (!nameOf.has(line.productId))
+          throw new BadRequestException('Product not found');
+      }
+      const shelfGuard = await this.serials.beginShelfGuard(
+        tx,
+        lines.map((l) => l.productId),
+      );
+
+      const itemsData = lines.map((line) => {
+        const unitCost = new Prisma.Decimal(line.unitCost);
+        // Tied to the returned line of the same product, else the first line.
+        const against =
+          ret.items.find((i) => i.productId === line.productId) ?? ret.items[0];
+        return {
+          purchaseReturnItemId: against.id,
+          productId: line.productId,
+          quantity: line.quantity,
+          unitCost,
+          lineTotal: unitCost.mul(line.quantity),
+        };
+      });
+      const totalAmount = itemsData.reduce(
+        (sum, item) => sum.add(item.lineTotal),
+        new Prisma.Decimal(0),
+      );
+      const replacementNumber = await nextSequenceNumber(
+        tx,
+        'purchaseReturnReplacement',
+        'PRPL',
+      );
+      const receivedAt = new Date(dto.receivedDate);
+      const record = await tx.purchaseReturnReplacement.create({
+        data: {
+          replacementNumber,
+          idempotencyKey: dto.idempotencyKey,
+          purchaseReturnId: ret.id,
+          supplierId: ret.supplierId,
+          totalAmount,
+          receivedDate: receivedAt,
+          reference: dto.reference?.trim() || null,
+          notes: dto.notes?.trim() || null,
+          adminId,
+          items: { create: itemsData },
+        },
+      });
+
+      // Stock first, so the serials have room on the shelf.
+      for (const line of lines) {
+        await this.inventoryService.recordMovement(tx, {
+          productId: line.productId,
+          type: InventoryLogType.ADJUSTMENT,
+          quantityIn: line.quantity,
+          reference: record.id,
+        });
+      }
+      const waiting = [...ret.units];
+      let serialCount = 0;
+      for (const line of lines) {
+        for (const serial of line.serials) {
+          const index = waiting.findIndex(
+            (u) => u.productId === line.productId,
+          );
+          const replaces = index >= 0 ? waiting.splice(index, 1)[0] : undefined;
+          await this.serials.registerUnits(tx, {
+            productId: line.productId,
+            serials: [serial],
+            source: ProductUnitSource.REPLACEMENT,
+            receivedAt,
+            adminId,
+            replacementId: record.id,
+            replacesUnitId: replaces?.id,
+            documentRef: ret.returnNumber,
+            partyName: ret.supplier.name,
+            reason: `Supplier replacement on ${ret.returnNumber}`,
+            amount: new Prisma.Decimal(line.unitCost),
+            skipShelfCheck: true,
+          });
+          serialCount += 1;
+        }
+      }
+      await shelfGuard.assert();
+
+      await this.activityLogService.log(tx, {
+        adminId,
+        action: 'RECEIVED_SUPPLIER_REPLACEMENT',
+        targetId: ret.id,
+        details:
+          `${replacementNumber} from ${ret.supplier.name} for ${ret.returnNumber}: ` +
+          lines
+            .map(
+              (l) =>
+                `${l.quantity} x ${nameOf.get(l.productId)} at ${l.unitCost}`,
+            )
+            .join(', ') +
+          `, worth ${totalAmount.toString()} (added back to what is owed)` +
+          (serialCount ? `, ${serialCount} serial(s)` : ''),
+      });
+    }, TRANSACTION_OPTIONS);
+
+    return this.findOne(id);
+  }
+
+  /**
+   * Correct only the date of a return, at any time. Nothing else moves, so
+   * stock, serials and amounts stay as they are.
+   */
+  async setReturnDate(id: string, returnDate: string, adminId: string) {
+    const when = new Date(returnDate);
+    // A day ahead allows for Sri Lanka being ahead of UTC.
+    if (when.getTime() > Date.now() + 24 * 60 * 60 * 1000) {
+      throw new BadRequestException('The return date cannot be in the future');
+    }
+    const ret = await this.prisma.purchaseReturn.findUnique({
+      where: { id },
+      select: {
+        returnNumber: true,
+        returnDate: true,
+        purchase: { select: { invoiceNumber: true, purchaseDate: true } },
+      },
+    });
+    if (!ret) throw new NotFoundException('Purchase return not found');
+    if (
+      ret.purchase &&
+      when.toISOString().slice(0, 10) <
+        ret.purchase.purchaseDate.toISOString().slice(0, 10)
+    ) {
+      throw new BadRequestException(
+        `The return cannot be dated before bill ${ret.purchase.invoiceNumber}`,
+      );
+    }
+    if (ret.returnDate.getTime() === when.getTime()) return this.findOne(id);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.purchaseReturn.update({
+        where: { id },
+        data: { returnDate: when },
+      });
+      await this.activityLogService.log(tx, {
+        adminId,
+        action: 'UPDATED_PURCHASE_RETURN_DATE',
+        targetId: id,
+        details: `${ret.returnNumber} date ${ret.returnDate.toISOString().slice(0, 10)} -> ${when.toISOString().slice(0, 10)}`,
+      });
+    }, TRANSACTION_OPTIONS);
+    return this.findOne(id);
+  }
+
+  /**
+   * The supplier's answer, given after the goods reached them: CREDIT
+   * (the value stays off what is owed) or back to PENDING. REPLACEMENT is
+   * set by recording the goods they send.
+   */
+  async setSettlement(
+    id: string,
+    settlement: PurchaseReturnSettlement,
+    adminId: string,
+  ) {
+    if (settlement === PurchaseReturnSettlement.REPLACEMENT) {
+      throw new BadRequestException(
+        'Record the goods the supplier sent to settle by replacement',
+      );
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "PurchaseReturn" WHERE id = ${id} FOR UPDATE`;
+      const ret = await tx.purchaseReturn.findUnique({
+        where: { id },
+        select: {
+          returnNumber: true,
+          isCancellation: true,
+          settlement: true,
+          supplier: { select: { name: true } },
+          _count: { select: { replacements: true } },
+        },
+      });
+      if (!ret) throw new NotFoundException('Purchase return not found');
+      if (ret.isCancellation) {
+        throw new BadRequestException(
+          'This return came from cancelling a purchase; it is already credited',
+        );
+      }
+      if (ret._count.replacements > 0) {
+        throw new BadRequestException(
+          'The supplier already sent replacement goods for this return',
+        );
+      }
+      if (ret.settlement === settlement) return;
+      await tx.purchaseReturn.update({ where: { id }, data: { settlement } });
+      await this.activityLogService.log(tx, {
+        adminId,
+        action: 'SET_SUPPLIER_RETURN_SETTLEMENT',
+        targetId: id,
+        details:
+          settlement === PurchaseReturnSettlement.CREDIT
+            ? `${ret.supplier.name} gave credit for ${ret.returnNumber}`
+            : `${ret.returnNumber} set back to waiting for ${ret.supplier.name}`,
+      });
+    }, TRANSACTION_OPTIONS);
+    return this.findOne(id);
+  }
+
   async remove(id: string, adminId: string) {
     const purchaseReturn = await this.prisma.purchaseReturn.findUnique({
       where: { id },
-      include: { items: true, purchase: true },
+      include: {
+        items: true,
+        purchase: true,
+        _count: { select: { replacements: true } },
+      },
     });
     if (!purchaseReturn)
       throw new NotFoundException('Purchase return not found');
-    this.assertEditable(purchaseReturn);
+    this.assertNoReplacements(purchaseReturn._count.replacements);
     this.assertNotCancellation(purchaseReturn);
+    this.assertPending(purchaseReturn.settlement);
 
     return this.prisma.$transaction(async (tx) => {
+      // Re-read under a lock: the supplier's answer may have been recorded since.
+      await tx.$queryRaw`SELECT id FROM "PurchaseReturn" WHERE id = ${id} FOR UPDATE`;
+      const locked = await tx.purchaseReturn.findUnique({
+        where: { id },
+        select: { settlement: true },
+      });
+      if (!locked) throw new NotFoundException('Purchase return not found');
+      this.assertPending(locked.settlement);
       if (purchaseReturn.purchaseId) {
         this.assertPurchaseActive(
           await this.lockPurchase(tx, purchaseReturn.purchaseId),
@@ -788,6 +1154,17 @@ export class PurchaseReturnsService {
     if (purchase.cancelledAt) {
       throw new BadRequestException(
         `Purchase ${purchase.invoiceNumber} is cancelled — reinstate it before changing its returns.`,
+      );
+    }
+  }
+
+  /** Deleting is open only until the supplier's answer is recorded. */
+  private assertPending(settlement: PurchaseReturnSettlement) {
+    if (settlement !== PurchaseReturnSettlement.PENDING) {
+      throw new BadRequestException(
+        settlement === PurchaseReturnSettlement.CREDIT
+          ? 'The supplier already gave credit for this return. Set it back to waiting first to delete it'
+          : 'The supplier already sent replacement goods for this return, so it can no longer be deleted',
       );
     }
   }
