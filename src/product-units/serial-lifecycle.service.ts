@@ -1378,7 +1378,7 @@ export class SerialLifecycleService {
   ) {
     const units = await tx.productUnit.findMany({
       where: { purchaseReturnId: purchaseReturn.id },
-      include: { replacedBy: { select: { serialNumber: true } } },
+      include: { replacedBy: { select: { serialNumber: true, source: true } } },
     });
     if (units.length === 0) return 0;
     await this.lockUnits(
@@ -1386,7 +1386,10 @@ export class SerialLifecycleService {
       units.map((u) => u.id),
     );
     for (const unit of units) {
-      if (unit.replacedBy) {
+      // Only goods the supplier sent block the return. A customer warranty
+      // swap uses the same link (the customer's new TV "replaces" the faulty
+      // one) but comes from our own stock, so it doesn't count here.
+      if (unit.replacedBy?.source === ProductUnitSource.REPLACEMENT) {
         throw new BadRequestException(
           `Serial ${unit.serialNumber} on return ${purchaseReturn.returnNumber} already has supplier replacement ${unit.replacedBy.serialNumber} — the return can't be changed`,
         );
