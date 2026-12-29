@@ -808,6 +808,51 @@ model ActivityLog {
   @@index([targetId])
 }
 
+// Balance tracker. After each saving request the balance sheet's
+// unexplained difference is worked out again. A BalanceCheck row is kept
+// only when it moved (and once, as BASELINE, when tracking starts), with the
+// balance sheet lines then, which of them moved, and the activity log
+// entries saved since the previous check. Read only by the balance sheet;
+// nothing else in the system depends on these tables.
+enum BalanceCheckKind {
+  BASELINE
+  CHANGE
+}
+
+model BalanceCheck {
+  id                  String           @id @default(uuid())
+  kind                BalanceCheckKind
+  checkedAt           DateTime         @default(now())
+  // The actions looked at: saved after windowFrom, up to windowTo.
+  windowFrom          DateTime?
+  windowTo            DateTime
+  previousUnexplained Decimal?
+  unexplained         Decimal
+  change              Decimal          @default(0)
+  // Every balance sheet line at this check, and the ones that moved since the last.
+  lines               Json
+  lineChanges         Json?
+  activityIds         String[]         @default([])
+  activityCount       Int              @default(0)
+  // The request that ran the check, e.g. "POST /inventory/adjust".
+  trigger             String?
+
+  @@index([checkedAt])
+}
+
+// The last check, one row (id "main"). version guards two checks at once.
+model BalanceCheckState {
+  id          String   @id
+  version     Int      @default(0)
+  checkedAt   DateTime
+  windowTo    DateTime
+  unexplained Decimal
+  lines       Json
+  // Entries already counted near windowTo, so the overlap isn't counted twice.
+  recentIds   String[] @default([])
+  updatedAt   DateTime @updatedAt
+}
+
 model Counter {
   key   String @id
   value Int    @default(0)
